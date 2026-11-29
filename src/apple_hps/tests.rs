@@ -161,17 +161,17 @@ fn cold_hevc_connection_retries_before_showing_an_error() {
 fn bind_loopback_peer() -> (TcpListener, UdpSocket, UdpSocket, u16) {
     let mut last_error = None;
     for _ in 0..128 {
-        let listener = TcpListener::bind(("127.0.0.2", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let control = UdpSocket::bind(("127.0.0.2", 0)).unwrap();
+        let port = control.local_addr().unwrap().port();
         let Some(video_port) = port.checked_add(1) else {
             continue;
         };
-        // Windows can reserve UDP ports independently of TCP. Keep all sockets
-        // open once a compatible pair has been found.
-        match UdpSocket::bind(("127.0.0.2", video_port))
-            .and_then(|video| UdpSocket::bind(("127.0.0.2", port)).map(|control| (video, control)))
-        {
-            Ok((video, control)) => return (listener, video, control, port),
+        // Let Windows select a usable UDP port. The TCP ephemeral allocator
+        // can select ports from a range Windows has reserved for UDP.
+        match UdpSocket::bind(("127.0.0.2", video_port)).and_then(|video| {
+            TcpListener::bind(("127.0.0.2", port)).map(|listener| (listener, video))
+        }) {
+            Ok((listener, video)) => return (listener, video, control, port),
             Err(error)
                 if matches!(
                     error.kind(),
