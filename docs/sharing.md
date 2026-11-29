@@ -1,17 +1,34 @@
 # Clipboard and files
 
-MacCanvas uses macOS Screen Sharing for the desktop and standard SSH/SFTP for
-encrypted file transfer. No extra Mac application or Windows helper executable
-is installed.
+MacCanvas uses macOS Screen Sharing for the desktop, clipboard, and file drag
+and drop in High Performance mode. The **Files** browser uses SSH/SFTP.
 
 ## High Performance clipboard
 
-In an HEVC session, enable **Share text and links** in **Clipboard** to share
-Unicode plain text and web URLs over the encrypted Apple Screen Sharing
-connection. Copy in the Mac window and paste in Windows as usual.
-Ctrl+V in the connected viewer sends Windows text before forwarding the paste to
+In an HEVC session, enable **Share text, images, and RTF** in **Clipboard** to
+share Unicode text, web URLs, PNG images, and RTF over the encrypted Apple Screen
+Sharing connection. Copy in the Mac window and paste in Windows as usual.
+Ctrl+V in the connected viewer sends the Windows clipboard before forwarding the paste to
 the Mac when **Ctrl shortcuts act as Command** is enabled. You can also share,
 pause, copy, or paste from the **Clipboard** toolbar panel.
+
+Windows bitmap clipboard images and Mac TIFF clipboard images can be converted
+to PNG. Images are limited to 16 megapixels and 6 MiB as PNG. Plain text and
+RTF each have a 1 MiB limit. The destination app chooses which clipboard format
+to use. SFTP file transfers are available from **Files**.
+
+## High Performance file transfers
+
+- **Windows to Mac.** Drag a file from Explorer onto the Mac desktop or into
+  an open Finder folder in MacCanvas.
+- **Mac to Windows.** Open the destination folder in Windows Explorer, then
+  drag a file from Finder out of MacCanvas and drop it in the Explorer folder.
+  Explorer chooses the destination and handles filename conflicts. The
+  in-window **Drop to Windows Downloads** target saves straight to Downloads
+  with a numbered suffix on conflicts.
+
+Transfers use the encrypted Screen Sharing connection. They support one
+regular file up to 1 GiB per transfer. SSH and a Mac helper are unnecessary.
 
 ## Standard VNC clipboard
 

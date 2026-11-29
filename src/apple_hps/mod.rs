@@ -4,6 +4,7 @@ mod bplist;
 mod control;
 mod crypto;
 pub mod cursor;
+mod file_transfer;
 mod offers;
 mod pasteboard;
 mod rtp;
@@ -199,12 +200,37 @@ impl Client {
         self.channel.request_clipboard()
     }
 
-    pub fn send_clipboard(&mut self, text: &str) -> Result<()> {
-        self.channel.send_clipboard(text)
+    pub fn send_clipboard(&mut self, content: &crate::clipboard::Content) -> Result<()> {
+        self.channel.send_clipboard(content)
     }
 
-    pub fn take_clipboard(&mut self) -> Option<Zeroizing<String>> {
+    pub fn take_clipboard(&mut self) -> Option<crate::clipboard::Content> {
         self.channel.take_clipboard()
+    }
+
+    pub(crate) fn drop_file(&mut self, path: &std::path::Path, x: u16, y: u16) -> Result<()> {
+        self.channel.drop_file(path, x, y, self.backing)
+    }
+
+    pub(crate) fn request_file(&mut self, directory: std::path::PathBuf) -> Result<()> {
+        self.channel.request_file(directory)
+    }
+
+    pub(crate) fn take_file_status(&mut self) -> Option<String> {
+        self.channel.files.status.take()
+    }
+
+    pub(crate) fn export_drag(
+        &mut self,
+        request: crate::drag_out::ExportRequest,
+        x: u16,
+        y: u16,
+    ) -> Result<()> {
+        self.channel.export_drag(request, x, y, self.backing)
+    }
+
+    pub(crate) fn take_remote_drag(&mut self) -> Option<Option<String>> {
+        self.channel.files.drag_changed.take()
     }
 
     pub fn open(

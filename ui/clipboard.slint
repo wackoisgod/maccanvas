@@ -32,12 +32,12 @@ export component HighPerformanceClipboardOverlay inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; }
                     Button { text: "Done"; clicked => { root.close(); } }
                 }
-                CheckBox { text: "Share text and links"; checked <=> root.shared; toggled => { root.changed(); } }
-                Text { text: "Copy in the Mac window to use the text in Windows. Press Ctrl+V in the Mac window to paste from Windows."; color: GlassTheme.muted; wrap: word-wrap; }
+                CheckBox { text: "Share text, images, and RTF"; checked <=> root.shared; toggled => { root.changed(); } }
+                Text { text: "Copy in the Mac window to use the clipboard in Windows. Press Ctrl+V in the Mac window to paste from Windows."; color: GlassTheme.muted; wrap: word-wrap; }
                 HorizontalLayout {
                     spacing: 8px;
-                    Button { text: "Copy Mac text"; enabled: root.shared; clicked => { root.copy-text(); } }
-                    Button { text: "Paste Windows text"; enabled: root.shared; clicked => { root.paste-text(); } }
+                    Button { text: "Copy Mac clipboard"; enabled: root.shared; clicked => { root.copy-text(); } }
+                    Button { text: "Paste Windows clipboard"; enabled: root.shared; clicked => { root.paste-text(); } }
                 }
             }
         }

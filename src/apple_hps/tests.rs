@@ -33,6 +33,40 @@ const SAMPLE: &[u8] = include_bytes!(concat!(
     "\\crates\\native-hevc\\tests\\data\\pattern444.hevc"
 ));
 
+const CLIP_RTF: &[u8] = b"{\\rtf1\\ansi \\b Styled clipboard fixture\\b0 }";
+
+fn clipboard_png() -> &'static [u8] {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    use std::sync::OnceLock;
+
+    static PNG: OnceLock<Vec<u8>> = OnceLock::new();
+    PNG.get_or_init(|| {
+        // Incompressible pixels force uploads to span encrypted records.
+        let mut state = 0x1234_abcd_u32;
+        let image: Vec<_> = (0..192 * 128 * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&image, 192, 128, ExtendedColorType::Rgba8)
+            .unwrap();
+        png
+    })
+}
+
+fn clipboard_fixture(text: &str) -> crate::clipboard::Content {
+    crate::clipboard::Content {
+        text: Some(Zeroizing::new(text.into())),
+        png: Some(Zeroizing::new(clipboard_png().to_vec())),
+        rtf: Some(Zeroizing::new(CLIP_RTF.to_vec())),
+    }
+}
+
 fn read_u32(stream: &mut impl Read) -> u32 {
     let mut bytes = [0; 4];
     stream.read_exact(&mut bytes).unwrap();
@@ -145,17 +179,25 @@ fn media_answer() -> Vec<u8> {
 
 #[test]
 fn encrypted_apple_peer_decodes_real_hevc_and_preserves_input_and_hello_gates() {
-    encrypted_apple_peer(false, 0);
+    encrypted_apple_peer(false, 0, false);
 }
 
 #[test]
 fn unexpected_hevc_control_disconnect_requests_automatic_reconnect() {
-    encrypted_apple_peer(true, 0);
+    encrypted_apple_peer(true, 0, false);
 }
 
 #[test]
 fn cold_hevc_connection_retries_before_showing_an_error() {
-    encrypted_apple_peer(false, 2);
+    encrypted_apple_peer(false, 2, false);
+}
+
+const DROP_FILE: &[u8] = b"The encrypted Windows file contents.";
+const FETCH_FILE: &[u8] = b"The encrypted Mac file contents.";
+
+#[test]
+fn encrypted_apple_file_drag_round_trips() {
+    encrypted_apple_peer(false, 0, true);
 }
 
 fn bind_loopback_peer() -> (TcpListener, UdpSocket, UdpSocket, u16) {
@@ -186,7 +228,7 @@ fn bind_loopback_peer() -> (TcpListener, UdpSocket, UdpSocket, u16) {
     panic!("Could not reserve Apple Screen Sharing test ports: {last_error:?}");
 }
 
-fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
+fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_files: bool) {
     let _peer_test = PEER_TEST.lock().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let mut audit = Audit::start(directory.path().join("audit")).unwrap();
@@ -252,6 +294,11 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
         let name = "HEVC \u{2019} fixture";
         let mut extended_name = vec![0; 22];
         extended_name[5..11].copy_from_slice(&[0x02, 0x80, 0xff, 0x81, 0x7f, 0xfe]);
+        if test_files {
+            extended_name[7] |= 0x02; // drag-out
+            extended_name[9] |= 0x02; // upload destination
+            extended_name[10] |= 0xa0; // drag archive and file stream
+        }
         extended_name.extend_from_slice(name.as_bytes());
         info.extend_from_slice(&(extended_name.len() as u32).to_be_bytes());
         info.extend_from_slice(&extended_name);
@@ -259,6 +306,7 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
         let mut prelude = [0; 78];
         socket.read_exact(&mut prelude).unwrap();
         assert_eq!(&prelude[..4], &[0x21, 0, 0, 62]);
+        assert_eq!(prelude[38] & 0xa0, 0xa0);
         let mut encodings = [0; 4];
         socket.read_exact(&mut encodings).unwrap();
         let mut methods =
@@ -326,17 +374,32 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
                 }
                 Some(0x0b) => {
                     assert_eq!(message, super::pasteboard::FETCH);
-                    let pasteboard =
-                        super::pasteboard::send_text("https://example.test/mac?label=東京")
-                            .unwrap();
-                    for part in [&pasteboard[..19], &pasteboard[19..]] {
+                    let pasteboard = super::pasteboard::send_content(&clipboard_fixture(
+                        "https://example.test/mac?label=東京",
+                    ))
+                    .unwrap();
+                    for part in pasteboard.chunks(60_000) {
                         socket.write_all(&cipher.encrypt(part).unwrap()).unwrap();
                     }
                 }
                 Some(0x1f) => {
                     let mut pasteboard = super::pasteboard::Incoming::default();
-                    let text = pasteboard.push(&message, true).unwrap();
-                    assert_eq!(&*text, "https://example.test/windows?label=Café");
+                    assert!(pasteboard.push(&message, true).is_none());
+                    assert!(pasteboard.in_progress());
+                    let content = loop {
+                        if let Some(content) =
+                            pasteboard.push(&read_record(&mut socket, &mut cipher), true)
+                        {
+                            break content;
+                        }
+                        assert!(pasteboard.in_progress());
+                    };
+                    assert_eq!(
+                        &*content.text.unwrap(),
+                        "https://example.test/windows?label=Café"
+                    );
+                    assert_eq!(&*content.png.unwrap(), clipboard_png());
+                    assert_eq!(&*content.rtf.unwrap(), CLIP_RTF);
                     clipboard_sent = true;
                 }
                 Some(0x10) => {
@@ -379,6 +442,9 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
             assert_eq!(&keepalive[..length], &[0]);
         }
         observed.send(()).unwrap();
+        if test_files {
+            exchange_files(&mut socket, &mut cipher);
+        }
         if shutdown_requested
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
@@ -493,11 +559,14 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
         );
         thread::sleep(Duration::from_millis(5));
     };
-    assert_eq!(&*clipboard, "https://example.test/mac?label=東京");
+    assert_eq!(
+        &*clipboard.text.unwrap(),
+        "https://example.test/mac?label=東京"
+    );
+    assert_eq!(&*clipboard.png.unwrap(), clipboard_png());
+    assert_eq!(&*clipboard.rtf.unwrap(), CLIP_RTF);
     session
-        .send_clipboard(Zeroizing::new(
-            "https://example.test/windows?label=Café".into(),
-        ))
+        .send_clipboard_content(clipboard_fixture("https://example.test/windows?label=Café"))
         .unwrap();
     let live_settings = StreamSettings {
         encoding: Encoding::Hevc30,
@@ -544,6 +613,78 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
         .unwrap();
     received.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(!session.is_closed());
+    if test_files {
+        let upload = directory.path().join("Résumé test.txt");
+        std::fs::write(&upload, DROP_FILE).unwrap();
+        session.drop_file(upload, 32, 24).unwrap();
+        wait_for_file_status(&receiver, "File sent to the Mac.");
+        let download = directory.path().join("Downloads");
+        std::fs::create_dir(&download).unwrap();
+        std::fs::write(download.join("Mac.txt"), "existing").unwrap();
+        session
+            .send(Command::Pointer {
+                x: 32,
+                y: 24,
+                buttons: 1,
+            })
+            .unwrap();
+        let drag_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(
+                receiver
+                    .recv_timeout(drag_deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                    .1,
+                Event::RemoteFileDrag(Some(_))
+            ) {
+                break;
+            }
+        }
+        session.request_file(download.clone()).unwrap();
+        session
+            .send(Command::Pointer {
+                x: 32,
+                y: 24,
+                buttons: 0,
+            })
+            .unwrap();
+        wait_for_file_status(&receiver, "Saved Mac (1).txt in Windows Downloads.");
+        assert_eq!(
+            std::fs::read(download.join("Mac (1).txt")).unwrap(),
+            FETCH_FILE
+        );
+        assert_eq!(
+            std::fs::read(download.join("Mac.txt")).unwrap(),
+            b"existing"
+        );
+        session
+            .send(Command::Pointer {
+                x: 32,
+                y: 24,
+                buttons: 1,
+            })
+            .unwrap();
+        let drag_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Event::RemoteFileDrag(Some(name)) = receiver
+                .recv_timeout(drag_deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .1
+            {
+                assert_eq!(name, "Mac.txt");
+                break;
+            }
+        }
+        let (export, file) = crate::drag_out::ExportRequest::new("Mac.txt".into());
+        export
+            .request_signal()
+            .store(true, std::sync::atomic::Ordering::Release);
+        session.export_drag(export, 32, 24).unwrap();
+        let staged = file.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(std::fs::read(staged.path()).unwrap(), FETCH_FILE);
+        wait_for_file_status(&receiver, "File ready for Explorer.");
+        assert_eq!(std::fs::read_dir(download).unwrap().count(), 2);
+    }
     let audio_deadline = Instant::now() + Duration::from_secs(5);
     while !std::fs::read_to_string(audit.audit().path())
         .unwrap()
@@ -598,9 +739,145 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
     assert!(log.contains("clipboard.received"));
     assert!(log.contains("clipboard.sent"));
     assert!(!log.contains("example.test"));
+    assert!(!log.contains("Styled clipboard fixture"));
     assert!(log.contains("media.audio.codec.process.closed"));
     assert!(!log.contains("FixtureOnly"));
     crate::audit::verify(&[audit.audit().path()]).unwrap();
+}
+
+fn wait_for_file_status(receiver: &mpsc::Receiver<(u64, Event)>, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        match receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            .1
+        {
+            Event::FileTransfer(status) if status == expected => return,
+            Event::FileTransfer(status)
+                if !(status.starts_with("Waiting")
+                    || status.starts_with("Sending")
+                    || status.starts_with("Receiving")) =>
+            {
+                panic!("Unexpected file transfer result: {status}")
+            }
+            Event::Error(error) => panic!("File transfer disconnected the fixture: {error}"),
+            _ => {}
+        }
+    }
+}
+
+fn exchange_files(socket: &mut std::net::TcpStream, cipher: &mut Records) {
+    use flate2::{Compression, write::ZlibEncoder};
+
+    fn message(socket: &mut std::net::TcpStream, cipher: &mut Records, kind: u8) -> Vec<u8> {
+        loop {
+            let data = read_record(socket, cipher);
+            if data[0] == kind {
+                return data;
+            }
+        }
+    }
+
+    fn file_packet(command: u16, id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x22, 0];
+        data.extend_from_slice(&(8 + body.len() as u32).to_be_bytes());
+        data.extend_from_slice(&[0, 1]);
+        data.extend_from_slice(&command.to_be_bytes());
+        data.extend_from_slice(id);
+        data.extend_from_slice(body);
+        data
+    }
+
+    let offer = message(socket, cipher, 0x20);
+    let upload_id = &offer[4..8];
+    for mask in [1, 0] {
+        let data = read_record(socket, cipher);
+        assert_eq!(data[0], 0x10);
+        let mut block: [u8; 16] = data[2..].try_into().unwrap();
+        aes::Aes128::new((&[21; 16]).into()).decrypt_block((&mut block).into());
+        assert_eq!(&block[11..], &[mask, 0, 32, 0, 24]);
+    }
+    let path = b"/Users/fixture/Desktop";
+    let mut destination = vec![0x1e, 0, 0, 0];
+    destination.extend_from_slice(upload_id);
+    destination.extend_from_slice(&(path.len() as u32).to_be_bytes());
+    destination.extend_from_slice(path);
+    for bytes in [&destination[..13], &destination[13..]] {
+        socket.write_all(&cipher.encrypt(bytes).unwrap()).unwrap();
+    }
+    for command in [2, 0x64, 0x65, 0x66, 0x68] {
+        let packet = message(socket, cipher, 0x22);
+        assert_eq!(&packet[10..14], upload_id);
+        assert_eq!(
+            u16::from_be_bytes(packet[8..10].try_into().unwrap()),
+            command
+        );
+        match command {
+            2 => assert_eq!(&packet[24..packet.len() - 1], path),
+            0x65 => assert_eq!(&packet[118..packet.len() - 1], "Résumé test.txt".as_bytes()),
+            0x66 => assert_eq!(&packet[18..], DROP_FILE),
+            _ => {}
+        }
+    }
+    let completion = file_packet(0xc8, upload_id, &[0; 4]);
+    socket
+        .write_all(&cipher.encrypt(&completion).unwrap())
+        .unwrap();
+
+    message(socket, cipher, 0x10);
+    let announcement = super::file_transfer::drag_offer(41, "Mac.txt").unwrap();
+    socket
+        .write_all(&cipher.encrypt(&announcement).unwrap())
+        .unwrap();
+    let request = message(socket, cipher, 0x0e);
+    assert_eq!(request.len(), 8);
+    assert_eq!(read_record(socket, cipher)[0], 0x10);
+    let offer = super::file_transfer::drag_offer(42, "Mac.txt").unwrap();
+    for bytes in [&offer[..23], &offer[23..]] {
+        socket.write_all(&cipher.encrypt(bytes).unwrap()).unwrap();
+    }
+    reply_to_download(socket, cipher);
+    message(socket, cipher, 0x10);
+    socket
+        .write_all(&cipher.encrypt(&announcement).unwrap())
+        .unwrap();
+    assert_eq!(message(socket, cipher, 0x0e).len(), 8);
+    let released = message(socket, cipher, 0x10);
+    let mut block: [u8; 16] = released[2..].try_into().unwrap();
+    aes::Aes128::new((&[21; 16]).into()).decrypt_block((&mut block).into());
+    assert_eq!(&block[11..], &[0, 0, 32, 0, 24]);
+    let unrelated_offer = super::file_transfer::drag_offer(43, "Other.txt").unwrap();
+    socket
+        .write_all(&cipher.encrypt(&unrelated_offer).unwrap())
+        .unwrap();
+    socket.write_all(&cipher.encrypt(&offer).unwrap()).unwrap();
+    reply_to_download(socket, cipher);
+
+    fn reply_to_download(socket: &mut std::net::TcpStream, cipher: &mut Records) {
+        let download = message(socket, cipher, 0x22);
+        assert_eq!(&download[8..10], &[0, 1]);
+        assert_eq!(&download[24..], b"/tmp/Mac.txt\0");
+        let id = &download[10..14];
+        let mut item = vec![0; 104];
+        item[0] = 1;
+        item[42..50].copy_from_slice(&(FETCH_FILE.len() as u64).to_be_bytes());
+        item[100..102].copy_from_slice(&7_u16.to_be_bytes());
+        item.extend_from_slice(b"Mac.txt\0");
+        let mut response = file_packet(0x65, id, &item);
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(FETCH_FILE).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut contents = vec![0; 2];
+        contents.extend_from_slice(&(FETCH_FILE.len() as u32).to_be_bytes());
+        contents.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        contents.extend_from_slice(&compressed);
+        response.extend(file_packet(0x67, id, &contents));
+        response.extend(file_packet(0x68, id, &[0; 4]));
+        socket
+            .write_all(&cipher.encrypt(&response).unwrap())
+            .unwrap();
+    }
 }
 
 #[test]

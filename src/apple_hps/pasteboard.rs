@@ -5,14 +5,17 @@ use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, 
 use zeroize::Zeroizing;
 
 use crate::{
-    clipboard,
+    clipboard::{self, Content},
     error::{Error, Result},
 };
 
 pub(super) const SEND: u8 = 0x1f;
 const HEADER: usize = 16;
-const MAX_ARCHIVE: usize = 4 * 1024 * 1024;
+const MAX_ARCHIVE: usize = 32 * 1024 * 1024;
+const MAX_SEND: usize = 7 * 1024 * 1024;
 const UTF8: &[u8] = b"public.utf8-plain-text";
+const PNG: &[u8] = b"public.png";
+const RTF: &[u8] = b"public.rtf";
 
 pub(super) fn monitor(enabled: bool) -> [u8; 8] {
     [0x15, 0, 0, if enabled { 1 } else { 2 }, 0, 0, 0, 0]
@@ -20,16 +23,40 @@ pub(super) fn monitor(enabled: bool) -> [u8; 8] {
 
 pub(super) const FETCH: [u8; 8] = [0x0b, 0, 0, 0, 0, 0, 0, 0];
 
-pub(super) fn send_text(text: &str) -> Result<Zeroizing<Vec<u8>>> {
-    clipboard::validate(text, true)?;
-    let text = Zeroizing::new(clipboard::normalize(text));
-    let mut archive = Zeroizing::new(Vec::with_capacity(20 + UTF8.len() + text.len()));
-    archive.extend_from_slice(&1_u32.to_be_bytes());
-    archive.extend_from_slice(&(UTF8.len() as u32).to_be_bytes());
-    archive.extend_from_slice(UTF8);
-    archive.extend_from_slice(&[0; 8]); // Reserved and alias count.
-    archive.extend_from_slice(&(text.len() as u32).to_be_bytes());
-    archive.extend_from_slice(text.as_bytes());
+pub(super) fn send_content(content: &Content) -> Result<Zeroizing<Vec<u8>>> {
+    content.validate()?;
+    let text = content
+        .text
+        .as_ref()
+        .map(|text| Zeroizing::new(clipboard::normalize(text)));
+    let flavors = [
+        (PNG, content.png.as_ref().map(|bytes| bytes.as_slice())),
+        (RTF, content.rtf.as_ref().map(|bytes| bytes.as_slice())),
+        (UTF8, text.as_ref().map(|text| text.as_bytes())),
+    ];
+    let mut archive = Zeroizing::new(Vec::with_capacity(
+        4 + flavors
+            .iter()
+            .filter_map(|(uti, payload)| payload.map(|bytes| 16 + uti.len() + bytes.len()))
+            .sum::<usize>(),
+    ));
+    archive.extend_from_slice(
+        &(flavors
+            .iter()
+            .filter(|(_, payload)| payload.is_some())
+            .count() as u32)
+            .to_be_bytes(),
+    );
+    for (uti, payload) in flavors
+        .into_iter()
+        .filter_map(|(uti, payload)| payload.map(|bytes| (uti, bytes)))
+    {
+        archive.extend_from_slice(&(uti.len() as u32).to_be_bytes());
+        archive.extend_from_slice(uti);
+        archive.extend_from_slice(&[0; 8]); // Flavor flags and alias count.
+        archive.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        archive.extend_from_slice(payload);
+    }
     let uncompressed = archive.len();
     let mut wire = Zeroizing::new(Vec::with_capacity(
         HEADER + uncompressed + uncompressed / 16 + 256,
@@ -45,10 +72,20 @@ pub(super) fn send_text(text: &str) -> Result<Zeroizing<Vec<u8>>> {
         ));
     }
     let compressed = (wire.len() - HEADER) as u32;
+    if compressed as usize > MAX_SEND {
+        return Err(Error::Clipboard(
+            "The compressed clipboard exceeds the Mac's 7 MiB send limit".into(),
+        ));
+    }
     wire[0] = SEND;
     wire[8..12].copy_from_slice(&(uncompressed as u32).to_be_bytes());
     wire[12..HEADER].copy_from_slice(&compressed.to_be_bytes());
     Ok(wire)
+}
+
+#[cfg(test)]
+pub(super) fn send_text(text: &str) -> Result<Zeroizing<Vec<u8>>> {
+    send_content(&Content::text(Zeroizing::new(text.to_owned())))
 }
 
 #[derive(Default)]
@@ -67,7 +104,7 @@ impl Incoming {
         self.remaining != 0
     }
 
-    pub fn push(&mut self, body: &[u8], enabled: bool) -> Option<Zeroizing<String>> {
+    pub fn push(&mut self, body: &[u8], enabled: bool) -> Option<Content> {
         let payload = if self.in_progress() {
             body
         } else {
@@ -96,7 +133,7 @@ impl Incoming {
     }
 }
 
-fn decode(compressed: &[u8], expanded: usize) -> Option<Zeroizing<String>> {
+fn decode(compressed: &[u8], expanded: usize) -> Option<Content> {
     if expanded == 0 || expanded > MAX_ARCHIVE {
         return None;
     }
@@ -111,7 +148,7 @@ fn decode(compressed: &[u8], expanded: usize) -> Option<Zeroizing<String>> {
     {
         return None;
     }
-    text_item(&archive[..expanded])
+    unpack(&archive[..expanded])
 }
 
 fn integer(reader: &mut Cursor<&[u8]>) -> Option<usize> {
@@ -130,52 +167,115 @@ fn bytes<'a>(reader: &mut Cursor<&'a [u8]>) -> Option<&'a [u8]> {
     Some(value)
 }
 
-fn text_item(archive: &[u8]) -> Option<Zeroizing<String>> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Flavor {
+    Utf8,
+    Utf16,
+    Url,
+    Png,
+    Tiff,
+    Rtf,
+}
+
+fn flavor(uti: &[u8]) -> Option<Flavor> {
+    Some(match uti {
+        UTF8
+        | b"public.plain-text"
+        | b"public.text"
+        | b"NSStringPboardType"
+        | b"text/plain"
+        | b"text/plain;charset=utf-8" => Flavor::Utf8,
+        b"public.utf16-plain-text" | b"public.utf16-external-plain-text" => Flavor::Utf16,
+        b"public.url" => Flavor::Url,
+        PNG | b"image/png" | b"Apple PNG pasteboard type" => Flavor::Png,
+        b"public.tiff" | b"image/tiff" | b"NeXT TIFF v4.0 pasteboard type" => Flavor::Tiff,
+        RTF | b"text/rtf" | b"application/rtf" | b"NeXT Rich Text Format v1.0 pasteboard type" => {
+            Flavor::Rtf
+        }
+        _ => return None,
+    })
+}
+
+fn unpack(archive: &[u8]) -> Option<Content> {
     let mut reader = Cursor::new(archive);
-    let count = integer(&mut reader)?;
-    let mut fallback = None;
-    for _ in 0..count {
-        let uti = bytes(&mut reader)?;
-        integer(&mut reader)?; // Reserved.
-        let aliases = integer(&mut reader)?;
-        for _ in 0..aliases {
-            bytes(&mut reader)?;
-            bytes(&mut reader)?;
+    while (reader.position() as usize) < archive.len() {
+        let item = read_item(&mut reader)?;
+        if !item.is_empty() {
+            return Some(item);
         }
-        let data = bytes(&mut reader)?;
-        if data.is_empty() || data.len() > clipboard::MAX_TEXT {
-            continue;
-        }
-        let text = if matches!(
-            uti,
-            UTF8 | b"public.plain-text" | b"public.text" | b"public.url"
-        ) {
-            let Some(text) = std::str::from_utf8(data).ok() else {
-                continue;
-            };
-            if uti == b"public.url"
-                && !url::Url::parse(text).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-            {
-                continue;
-            }
-            Zeroizing::new(clipboard::normalize(text))
-        } else if uti == b"public.utf16-plain-text" || uti == b"public.utf16-external-plain-text" {
-            let Some(text) = utf16_text(data) else {
-                continue;
-            };
-            text
-        } else {
-            continue;
-        };
-        if clipboard::validate(&text, true).is_err() {
-            continue;
-        }
-        if uti == UTF8 {
-            return Some(text);
-        }
-        fallback.get_or_insert(text);
     }
-    fallback
+    None
+}
+
+fn read_item(reader: &mut Cursor<&[u8]>) -> Option<Content> {
+    let count = integer(reader)?;
+    if count > 4096 {
+        return None;
+    }
+    let mut content = Content::default();
+    let mut text_flavor = None;
+    let mut tiff = None;
+    for _ in 0..count {
+        let mut kind = flavor(bytes(reader)?);
+        integer(reader)?; // Flavor flags.
+        let aliases = integer(reader)?;
+        if aliases > 4096 {
+            return None;
+        }
+        for _ in 0..aliases {
+            bytes(reader)?;
+            let alias = bytes(reader)?;
+            if kind.is_none() {
+                kind = flavor(alias);
+            }
+        }
+        let data = bytes(reader)?;
+        if data.is_empty() {
+            continue;
+        }
+        match kind {
+            Some(Flavor::Png) if content.png.is_none() => {
+                content.png = clipboard::png_bytes(data).map(|png| Zeroizing::new(png.to_vec()));
+            }
+            Some(Flavor::Tiff) if tiff.is_none() => tiff = Some(data),
+            Some(Flavor::Rtf) if content.rtf.is_none() && clipboard::valid_rtf(data) => {
+                content.rtf = Some(Zeroizing::new(data.to_vec()));
+            }
+            Some(kind @ (Flavor::Utf8 | Flavor::Utf16 | Flavor::Url))
+                if text_flavor != Some(Flavor::Utf8)
+                    && (text_flavor.is_none() || kind == Flavor::Utf8) =>
+            {
+                if let Some(text) = decode_text(kind, data) {
+                    content.text = Some(text);
+                    text_flavor = Some(kind);
+                }
+            }
+            _ => (),
+        }
+    }
+    if content.png.is_none() {
+        content.png = tiff.and_then(clipboard::tiff_to_png);
+    }
+    Some(content)
+}
+
+fn decode_text(kind: Flavor, data: &[u8]) -> Option<Zeroizing<String>> {
+    if data.len() > clipboard::MAX_TEXT {
+        return None;
+    }
+    let text = if kind == Flavor::Utf16 {
+        utf16_text(data)?
+    } else {
+        let text = std::str::from_utf8(data).ok()?;
+        if kind == Flavor::Url
+            && !url::Url::parse(text).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        {
+            return None;
+        }
+        Zeroizing::new(clipboard::normalize(text))
+    };
+    clipboard::validate(&text, true).ok()?;
+    Some(text)
 }
 
 fn utf16_text(data: &[u8]) -> Option<Zeroizing<String>> {
@@ -219,7 +319,7 @@ mod tests {
         assert!(!receiver.in_progress());
         assert!(receiver.push(&sample, false).is_none());
         assert_eq!(
-            &*receiver.push(&sample, true).unwrap(),
+            &*receiver.push(&sample, true).unwrap().text.unwrap(),
             "https://example.test/?label=日本語"
         );
     }
@@ -236,7 +336,10 @@ mod tests {
             archive.extend_from_slice(&(value.len() as u32).to_be_bytes());
             archive.extend_from_slice(value.as_bytes());
             assert_eq!(
-                text_item(&archive).as_deref().map(String::as_str),
+                unpack(&archive)
+                    .and_then(|content| content.text)
+                    .as_deref()
+                    .map(String::as_str),
                 accepted.then_some(value)
             );
         }

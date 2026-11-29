@@ -101,6 +101,7 @@ export component App inherits Window {
     in-out property <bool> files-use-saved;
     in property <bool> files-connected;
     in property <bool> hevc-active;
+    in property <bool> remote-file-drag;
     in-out property <bool> audio-open: false;
     in-out property <bool> audio-muted: false;
     in-out property <float> audio-volume: 100;
@@ -160,6 +161,12 @@ export component App inherits Window {
     in-out property <bool> help-open: false;
     in-out property <bool> confirm-delete: false;
     out property <float> canvas-width: canvas.width / 1px;
+    out property <float> canvas-origin-x: canvas.absolute-position.x / 1px;
+    out property <float> canvas-origin-y: canvas.absolute-position.y / 1px;
+    out property <float> file-drop-width: 206;
+    out property <float> file-drop-height: 46;
+    out property <float> file-drop-left: canvas-width - file-drop-width - 16;
+    out property <float> file-drop-top: canvas-height - file-drop-height - 16;
     out property <float> canvas-height: canvas.height / 1px;
     in property <image> remote-cursor-image;
     in property <bool> remote-cursor-ready: false;
@@ -512,6 +519,16 @@ export component App inherits Window {
                         y: remote-pointer.mouse-y - root.remote-cursor-hotspot-y * root.remote-cursor-zoom * 1px;
                         width: root.remote-cursor-width * root.remote-cursor-zoom * 1px;
                         height: root.remote-cursor-height * root.remote-cursor-zoom * 1px;
+                    }
+                    if root.remote-file-drag && !root.modal-open : Rectangle {
+                        x: root.file-drop-left * 1px; y: root.file-drop-top * 1px;
+                        width: root.file-drop-width * 1px; height: root.file-drop-height * 1px;
+                        background: #102137f0; border-color: #83baff; border-width: 2px; border-radius: 10px;
+                        accessible-role: groupbox; accessible-label: "Drop to Windows Downloads";
+                        Text {
+                            text: "Drop to Windows Downloads"; color: #ffffff; font-size: 12px;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
                     }
                     if root.immersive : Rectangle {
                         x: 12px; y: 12px; width: 310px; height: 40px;

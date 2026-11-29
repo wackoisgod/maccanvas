@@ -12,6 +12,7 @@ use std::{
 use crate::{
     audit::{self, Level, Scope},
     auth::Credentials,
+    clipboard::Content,
     credentials::{self, AuditedConsent, AuditedVault, CredentialSource, CredentialStore},
     error::{Error, Result},
     framebuffer::Framebuffer,
@@ -45,6 +46,8 @@ pub enum Event {
         credentials_saved: bool,
     },
     Warning(String),
+    FileTransfer(String),
+    RemoteFileDrag(Option<String>),
     Audio(crate::audio::Status),
     Cursor {
         update: crate::apple_hps::cursor::Update,
@@ -76,7 +79,7 @@ struct Control {
     clipboard_enabled: AtomicBool,
     clipboard_utf8: AtomicBool,
     clipboard_pending: AtomicUsize,
-    clipboard_text: Mutex<Option<Zeroizing<String>>>,
+    clipboard_text: Mutex<Option<Content>>,
 }
 
 impl Control {
@@ -126,9 +129,20 @@ pub struct Session {
 enum WriterCommand {
     Input(Command),
     ClipboardServer(crate::clipboard::Packet),
-    ClipboardLocal(Zeroizing<String>),
+    ClipboardLocal(Content),
     ClipboardEnabled(bool),
     ClipboardFetch,
+    DropFile {
+        path: std::path::PathBuf,
+        x: u16,
+        y: u16,
+    },
+    RequestFile(std::path::PathBuf),
+    ExportDrag {
+        request: crate::drag_out::ExportRequest,
+        x: u16,
+        y: u16,
+    },
     Complete {
         size: crate::geometry::Extent,
         bytes: u64,
@@ -267,6 +281,38 @@ impl Session {
         self.streaming.encoding.is_hevc()
     }
 
+    pub fn drop_file(&self, path: std::path::PathBuf, x: u16, y: u16) -> Result<()> {
+        self.post_file(WriterCommand::DropFile { path, x, y })
+    }
+
+    pub fn request_file(&self, directory: std::path::PathBuf) -> Result<()> {
+        self.post_file(WriterCommand::RequestFile(directory))
+    }
+
+    pub fn export_drag(
+        &self,
+        request: crate::drag_out::ExportRequest,
+        x: u16,
+        y: u16,
+    ) -> Result<()> {
+        self.post_file(WriterCommand::ExportDrag { request, x, y })
+    }
+
+    fn post_file(&self, command: WriterCommand) -> Result<()> {
+        if !self.uses_hevc() {
+            return Err(Error::Configuration(
+                "Drag and drop requires High Performance mode.".into(),
+            ));
+        }
+        self.sender.try_send(command).map_err(|error| {
+            let message = match error {
+                TrySendError::Full(_) => "The connection is busy. Try the file drop again.",
+                TrySendError::Disconnected(_) => "The connection has closed.",
+            };
+            Error::Protocol(message.into())
+        })
+    }
+
     pub fn requires_reconnect(&self, settings: StreamSettings) -> bool {
         self.streaming.requires_reconnect(settings)
     }
@@ -323,17 +369,27 @@ impl Session {
     }
 
     pub fn send_clipboard(&self, text: Zeroizing<String>) -> Result<()> {
+        self.send_clipboard_content(Content::text(text))
+    }
+
+    pub fn send_clipboard_content(&self, content: Content) -> Result<()> {
         if !self.control.clipboard_enabled.load(Ordering::Acquire) {
-            return Err(Error::Clipboard(
-                "Enable plain-text clipboard sharing first".into(),
-            ));
+            return Err(Error::Clipboard("Enable clipboard sharing first".into()));
         }
         if self.uses_hevc() {
-            crate::clipboard::validate(&text, true)?;
+            content.validate()?;
         } else {
-            crate::clipboard::validate_vnc(&text, self.clipboard_utf8())?;
+            let Some(text) = &content.text else {
+                return Err(Error::Clipboard(
+                    "Standard VNC requires plain-text clipboard data".into(),
+                ));
+            };
+            crate::clipboard::validate_vnc(text, self.clipboard_utf8())?;
         }
-        self.post(WriterCommand::ClipboardLocal(text))
+        if content.is_empty() {
+            return Ok(());
+        }
+        self.post(WriterCommand::ClipboardLocal(content))
     }
 
     pub fn request_clipboard(&self) -> Result<()> {
@@ -345,7 +401,7 @@ impl Session {
         self.post(WriterCommand::ClipboardFetch)
     }
 
-    pub fn take_clipboard(&self) -> Result<Option<Zeroizing<String>>> {
+    pub fn take_clipboard(&self) -> Result<Option<Content>> {
         Ok(self
             .control
             .clipboard_text
@@ -586,7 +642,7 @@ fn run(
             match notice {
                 Notice::Text(text) => {
                     if writer_control.clipboard_enabled.load(Ordering::Acquire) {
-                        *writer_control.clipboard_text.lock().map_err(|_| Error::Clipboard("Clipboard queue is unavailable".into()))? = Some(text);
+                        *writer_control.clipboard_text.lock().map_err(|_| Error::Clipboard("Clipboard queue is unavailable".into()))? = Some(Content::text(text));
                     }
                 }
                 Notice::Mode(utf8) => { writer_control.clipboard_utf8.store(utf8, Ordering::Release); }
@@ -733,7 +789,10 @@ fn write_loop(
         match incoming.recv_timeout(delay) {
             Ok(WriterCommand::ClipboardFetch) => (),
             Ok(WriterCommand::ClipboardEnabled(enabled)) => clipboard.enable(writer, enabled)?,
-            Ok(WriterCommand::ClipboardLocal(text)) => {
+            Ok(WriterCommand::ClipboardLocal(content)) => {
+                let Some(text) = content.text else {
+                    continue;
+                };
                 for notice in clipboard.local(writer, text)? {
                     noticed(notice)?;
                 }
@@ -757,6 +816,11 @@ fn write_loop(
                 }
                 last_request = Instant::now();
             }
+            Ok(
+                WriterCommand::DropFile { .. }
+                | WriterCommand::RequestFile(_)
+                | WriterCommand::ExportDrag { .. },
+            ) => (),
             Ok(WriterCommand::Input(command)) => {
                 command.write(writer)?;
                 if matches!(command, Command::Refresh { .. }) {

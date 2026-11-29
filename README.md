@@ -25,7 +25,7 @@ One portable viewer. No extra DLLs or subscription.
 - **Familiar controls:** mouse, keyboard, Windows-sensitive scrolling, full screen, and optional Ctrl-to-Command shortcuts.
 - **Glass-inspired appearance:** black/charcoal in dark mode, Apple-style whites and grays in light mode, and system-blue controls. Follows Windows appearance preferences.
 - **Easy updates:** checks the official release on launch and prompts before a verified, one-click update and restart.
-- **Clipboard and files:** opt-in VNC text sharing, encrypted Unicode clipboard, and verified SFTP file transfers.
+- **Clipboard and files:** text, links, images, rich text, and file drag and drop in High Performance mode, plus opt-in VNC text sharing and verified SFTP transfers.
 - **Local security audit:** structured JSONL evidence, process ancestry, connection history, and file-transfer receipts.
 
 ## Install
@@ -167,10 +167,12 @@ The optional converter uses standard LOAS/WAVE pipes, not a linked viewer codec.
 
 ## Clipboard and files
 
-In a High Performance session, open **Clipboard** and enable **Share text and
-links** to use Apple's encrypted Screen Sharing connection. Copy in the Mac window
-as usual. Press Ctrl+V in the Mac window to send Windows text and paste it. The
-panel also lets you copy from the Mac or paste from Windows explicitly.
+In a High Performance session, open **Clipboard** and enable **Share text,
+images, and RTF** to share through Apple's encrypted Screen Sharing connection.
+Copy in the Mac window as usual. Press Ctrl+V in the Mac window to paste from
+Windows. Both directions support Unicode text, URLs, PNG images, and RTF in apps
+that provide or accept those formats. The panel also offers explicit copy and
+paste actions.
 
 For a standard VNC session, click **Copy Mac** to open the Clipboard panel and
 enable optional VNC text sharing. Standard VNC supports Latin-1. Unicode
@@ -190,8 +192,11 @@ fingerprint before trusting a new Mac. Saved Mac logins require fresh Windows He
 
 Send or receive single files without overwriting existing files. Uploads are
 SHA-256 checked by reading them back before the final file is created.
-Folders, images/rich-text clipboard formats, and Apple's proprietary drag-and-drop
-transfer are not supported. [Setup and compatibility](docs/sharing.md).
+In High Performance mode, drag a file from Explorer onto the Mac desktop or
+an open Finder folder in MacCanvas. To download, drag a file from Finder out
+of MacCanvas and drop it into a Windows Explorer folder, or use
+**Drop to Windows Downloads** in the viewer.
+[Setup and compatibility](docs/sharing.md).
 
 ## Saved-login privacy
 
