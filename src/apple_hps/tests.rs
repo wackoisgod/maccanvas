@@ -157,15 +157,39 @@ fn cold_hevc_connection_retries_before_showing_an_error() {
     encrypted_apple_peer(false, 2);
 }
 
+fn bind_loopback_peer() -> (TcpListener, UdpSocket, UdpSocket, u16) {
+    let mut last_error = None;
+    for _ in 0..128 {
+        let listener = TcpListener::bind(("127.0.0.2", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let Some(video_port) = port.checked_add(1) else {
+            continue;
+        };
+        // Windows can reserve UDP ports independently of TCP. Keep all sockets
+        // open once a compatible pair has been found.
+        match UdpSocket::bind(("127.0.0.2", video_port))
+            .and_then(|video| UdpSocket::bind(("127.0.0.2", port)).map(|control| (video, control)))
+        {
+            Ok((video, control)) => return (listener, video, control, port),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                last_error = Some(error);
+            }
+            Err(error) => panic!("Could not bind Apple Screen Sharing test media: {error}"),
+        }
+    }
+    panic!("Could not reserve Apple Screen Sharing test ports: {last_error:?}");
+}
+
 fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
     let _peer_test = PEER_TEST.lock().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let mut audit = Audit::start(directory.path().join("audit")).unwrap();
-    let listener = TcpListener::bind(("127.0.0.2", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    assert!(port < 65535);
-    let video_socket = UdpSocket::bind(("127.0.0.2", port + 1)).unwrap();
-    let control_socket = UdpSocket::bind(("127.0.0.2", port)).unwrap();
+    let (listener, video_socket, control_socket, port) = bind_loopback_peer();
     let (observed, received) = mpsc::channel();
     let (shutdown, shutdown_requested) = mpsc::channel();
     let private = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
