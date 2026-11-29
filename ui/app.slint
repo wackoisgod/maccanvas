@@ -150,6 +150,9 @@ export component App inherits Window {
     in-out property <bool> manual-bandwidth: false;
     in-out property <string> target-mbps: "10";
     in-out property <bool> manual-hevc-bitrate: false;
+    in-out property <bool> planar-fit: false;
+    in-out property <int> hevc-color-index: 0;
+    in property <bool> automatic-hevc-420: false;
     in-out property <string> hevc-mbps: "60";
     in-out property <string> max-fps: "60";
     in property <string> encoding-description;
@@ -603,6 +606,16 @@ export component App inherits Window {
                         }
                         if root.encoding-index >= 2 : CheckBox { text: "Use a manual bandwidth target"; checked <=> root.manual-bandwidth; }
                         if root.encoding-index < 2 : CheckBox { text: "Use a manual HEVC bitrate ceiling"; checked <=> root.manual-hevc-bitrate; }
+                        if root.encoding-index < 2 : HorizontalLayout {
+                            spacing: 8px;
+                            Caption { text: "HEVC color mode"; }
+                            ComboBox {
+                                accessible-label: "HEVC color mode";
+                                model: [root.automatic-hevc-420 ? "Automatic (hardware 4:2:0)" : "Automatic", "Hardware 4:2:0", "Standard HEVC"];
+                                current-index <=> root.hevc-color-index;
+                            }
+                        }
+                        if root.encoding-index < 2 && (root.hevc-color-index == 2 || (root.hevc-color-index == 0 && !root.automatic-hevc-420)) : CheckBox { text: "Scale small FFmpeg windows before color conversion"; checked <=> root.planar-fit; }
                         if root.manual-hevc-bitrate && root.encoding-index < 2 : HorizontalLayout {
                             Caption { text: "HEVC bitrate (Mbps)"; }
                             LineEdit { accessible-label: "HEVC bitrate Mbps"; text <=> root.hevc-mbps; input-type: InputType.decimal; }

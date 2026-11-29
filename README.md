@@ -278,13 +278,43 @@ launching; remove it with `Remove-Item Env:MACCANVAS_VIDEO_DECODER` to return to
 automatic selection. `SLINT_BACKEND=winit-software` selects software UI rendering.
 Use `MACCANVAS_VIDEO_DECODER=d3d11` to test the Intel/AMD-first D3D11 path on a
 hybrid system, or `MACCANVAS_VIDEO_DECODER=nvdec` to test NVIDIA NVDEC only.
-These are explicit diagnostic overrides; unset the variable or use `auto` to
-follow Windows' GPU selection.
-GPU decoding and color conversion use NVDEC or D3D11, followed by a readback for
-the Slint GPU renderer. Direct D3D11/OpenGL texture sharing is experimental and
-disabled by default after failing live presentation testing; it can be requested
-with `MACCANVAS_GPU_PRESENTATION=shared` for diagnostics only. Unsupported streams
-or hardware decode errors fall back to libde265. HEVC frames use a bounded
+Unset the variable or set it to `auto` to follow Windows' GPU selection.
+
+To compare FFmpeg software decoding, build the optional bridge alongside `maccanvas.exe`
+with `scripts/build-ffmpeg-decoder.ps1 -Sdk <FFmpeg-8.x-shared-SDK> -Destination <viewer-folder>`.
+Use an x64 Windows shared SDK with `include`, `lib`, and `bin` directories. Launch the
+`Launch-FFmpeg.cmd` beside the viewer, or set `MACCANVAS_VIDEO_DECODER=ffmpeg` before launching it.
+The viewer labels this session **FFmpeg CPU**, and `--video-info` reports any bridge load error.
+The standard single-executable build includes libde265 as its software fallback.
+
+The bridge was tested with the [BtbN FFmpeg builds](https://github.com/BtbN/FFmpeg-Builds/releases)
+x64 LGPL shared SDK `ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip` reporting
+`n8.1.3-41-ga8029b6528-20261126`, with archive SHA-256
+`0543d7bb6126570ead0f5d24d9aa307231d7716802ba06e73594f5030969a231`.
+
+HEVC session logs include five-second rates for assembled, decoded and presented
+frames, plus p95 frame spacing, assembly-to-presentation time for software frames,
+and the Windows viewport size.
+
+Under **Quality → HEVC color mode**, **Automatic** selects the tested Radeon
+8060S HEVC Main hardware path when Windows selects that GPU and MacCanvas can
+open the optional FFmpeg bridge. It prefers direct GPU presentation on that
+configuration. **Hardware 4:2:0** explicitly requests a single-picture HEVC Main
+stream from the Mac's built-in High Performance Screen Sharing. That option
+requires the FFmpeg bridge and a Windows GPU with D3D11VA HEVC Main support.
+Both show **D3D11 4:2:0** after the hardware decoder produces a frame. Chroma
+subsampling can soften colored text. Choose **Standard HEVC** to use the
+original HEVC negotiation. Applying a color mode reconnects.
+
+**Scale small FFmpeg windows
+before color conversion** applies live to 4:4:4 viewports up to 640,000 pixels.
+
+Windows GPU decoding and color conversion use NVDEC or D3D11. To request
+presentation without CPU readback, set `MACCANVAS_GPU_PRESENTATION=shared`
+before starting the viewer. MacCanvas requests desktop OpenGL and shares the
+D3D11 texture with Slint. If sharing fails, the viewer uses GPU readback and
+records `media.hevc.presentation.fallback`. Set `MACCANVAS_GPU_PRESENTATION=readback`
+to override automatic sharing. HEVC frames use a bounded
 latest-frame pacer, and cached Mac cursor shapes are drawn locally.
 
 Protocol references and prior art: [TigerVNC](https://tigervnc.org/),

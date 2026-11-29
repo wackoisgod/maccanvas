@@ -1,6 +1,7 @@
 /*
  * MacCanvas modifications, 2026-11-02: propagate slice decoding failures and
  * preserve display reordering across complete access-unit boundaries.
+ * MacCanvas modifications, 2026-11-27: handle worker-pool startup failure.
  *
  * H.265 video codec.
  * Copyright (c) 2013-2014 struktur AG, Dirk Farin <farin@struktur.de>
@@ -171,11 +172,9 @@ void decoder_context::set_image_allocation_functions(de265_image_allocation* all
 
 de265_error decoder_context::start_thread_pool(int nThreads)
 {
-  thread_pool_.start(nThreads);
-
-  num_worker_threads = nThreads;
-
-  return DE265_OK;
+  de265_error result = thread_pool_.start(nThreads);
+  num_worker_threads = de265_isOK(result) ? nThreads : 0;
+  return result;
 }
 
 

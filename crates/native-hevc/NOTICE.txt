@@ -19,9 +19,10 @@ needed to build or run. The decoder is CPU-only, with runtime-dispatched SSE4.1
 and scalar fallback; no GPU acceleration is claimed.
 Full-range 8-bit 4:4:4 RGBA conversion uses x64's mandatory SSE2 with Q14
 coefficients (at most one RGB level of rounding difference). Scalar row tails,
-limited-range 4:4:4, and 4:2:0 retain the scalar BT.709 conversion. All image/input
-limits and native error handling are unchanged. No native worker threads are
-started: streams without WPP or tiles cannot parallelize slice decoding.
+limited-range 4:4:4, and 4:2:0 retain the scalar BT.709 conversion. The decoder
+uses up to four internal workers for in-loop filtering and for slice decoding
+when the stream supports wavefronts or tiles. The lack of wavefronts or tiles
+is treated as informational because the decoder can still parallelize filtering.
 
 The following PowerShell commands validate this crate independently:
 $env:CARGO_TARGET_DIR = 'C:\Users\juanc\Ortega\maccanvas\target\native-hevc-check'
@@ -39,7 +40,7 @@ Input preflight rejects malformed headers, unsupported formats, oversized coded
 dimensions (including dimensions hidden by cropping), and oversized input before
 passing it to native code. Native buffer allocation independently enforces the
 image bounds. Nonfatal preflight rejection does not mutate decoder state.
-Native errors and warnings fail explicitly and poison the decoder.
+Native errors and bitstream warnings fail explicitly and poison the decoder.
 
 API: native_hevc::{Decoder, DecodedFrame, Error, Result}
 Decoder::new() -> Result<Decoder>

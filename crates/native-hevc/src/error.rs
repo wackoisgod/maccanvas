@@ -10,6 +10,7 @@ pub enum Error {
     UnsupportedBitDepth { luma: u32, chroma: u32 },
     UnsupportedChroma(u32),
     Native { code: i32, message: String },
+    Ffmpeg(String),
     AllocationFailed,
     ResourceLimit(&'static str),
     IncompleteStream { submitted: u64, decoded: u64 },
@@ -41,6 +42,7 @@ impl fmt::Display for Error {
                 )
             }
             Self::Native { code, message } => write!(f, "libde265 error {code}: {message}"),
+            Self::Ffmpeg(message) => write!(f, "FFmpeg HEVC: {message}"),
             Self::AllocationFailed => f.write_str("unable to allocate HEVC output memory"),
             Self::ResourceLimit(reason) => write!(f, "HEVC resource limit: {reason}"),
             Self::IncompleteStream { submitted, decoded } => write!(

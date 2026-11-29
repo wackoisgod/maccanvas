@@ -427,8 +427,9 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     };
-    assert_eq!((frame.size.width, frame.size.height), (64, 48));
-    assert_eq!(&frame.rgba[..4], &[0, 42, 0, 255]);
+    assert_eq!((frame.source.width, frame.source.height), (64, 48));
+    assert_eq!(&frame.image.rgba[..4], &[0, 42, 0, 255]);
+    assert!(frame.assembled_at.is_some());
     assert_eq!(
         session
             .counters

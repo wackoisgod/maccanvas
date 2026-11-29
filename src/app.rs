@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use fast_image_resize::FilterType;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
 use slint::{
@@ -28,7 +29,7 @@ use maccanvas::{
     geometry::{Extent, Viewport},
     input::{self, Command},
     profiles::{self, AuthMode, Profile, Settings},
-    render::{Job, Renderer},
+    render::{FrameNotifier, Job, Renderer},
     session::{Event, Frames, Request, Session},
     streaming::{Encoding, StreamSettings, encoding_name, parse_hevc_bitrate_mbps, raw_estimate},
     telemetry::{self, Monitor},
@@ -71,11 +72,13 @@ struct State {
     generation: u64,
     frames: Frames,
     frame: Option<Arc<Framebuffer>>,
+    assembled_at: Option<Instant>,
     gpu_frame: Option<Arc<maccanvas::render::gpu::nvdec::Frame>>,
     gpu_renderer: bool,
     source_size: Option<Extent>,
     viewport: Option<Viewport>,
     renderer: Renderer,
+    frame_notifier: FrameNotifier,
     ticket: u64,
     layout: (f32, f32, f32),
     buttons: u8,
@@ -87,6 +90,8 @@ struct State {
     modifiers: [bool; 4],
     monitor: Monitor,
     frame_number: u64,
+    image_frame_number: Option<u64>,
+    image_assembled_at: Option<Instant>,
     last_displayed_frame: u64,
     theme_checked: Instant,
     updater: Updater,
@@ -332,7 +337,7 @@ fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     if width <= 0.0 || height <= 0.0 {
         return Ok(());
     }
-    let viewport = {
+    let (viewport, scaling) = {
         let mut state = state.borrow_mut();
         let Some(size) = state.source_size else {
             return Ok(());
@@ -340,34 +345,61 @@ fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
         let viewport = Viewport::fit(size, width, height, dpi)?;
         state.layout = (width, height, dpi);
         state.viewport = Some(viewport);
+        if let Some(session) = &state.session {
+            let packed = if state.settings.streaming.planar_fit {
+                u64::from(viewport.pixels.width) << 32 | u64::from(viewport.pixels.height)
+            } else {
+                0
+            };
+            session
+                .counters
+                .video_viewport
+                .store(packed, Ordering::Relaxed);
+        }
         state.ticket += 1;
+        let mut scaling = if state.gpu_renderer {
+            "GPU fit"
+        } else {
+            "Lanczos fit"
+        };
         if let Some(frame) = state.frame.clone() {
-            if state.gpu_renderer {
+            let hevc = state.session.as_ref().is_some_and(Session::uses_hevc);
+            let resize_hevc = hevc
+                && viewport.pixels.width < frame.size.width
+                && viewport.pixels.height < frame.size.height;
+            if state.gpu_renderer && !resize_hevc {
                 let mut pixels =
                     SharedPixelBuffer::<Rgba8Pixel>::new(frame.size.width, frame.size.height);
                 pixels.make_mut_bytes().copy_from_slice(&frame.rgba);
                 app.set_frame_image(slint::Image::from_rgba8(pixels));
+                state.image_frame_number = Some(state.frame_number);
+                state.image_assembled_at = state.assembled_at;
             } else {
+                let filter = if hevc {
+                    FilterType::Bilinear
+                } else {
+                    FilterType::Lanczos3
+                };
+                if hevc {
+                    scaling = "Bilinear fit";
+                }
                 state.renderer.request(Job {
                     frame,
                     viewport,
+                    filter,
                     generation: state.generation,
                     ticket: state.ticket,
                     frame_number: state.frame_number,
+                    assembled_at: state.assembled_at,
                 })?;
             }
         }
-        viewport
+        (viewport, scaling)
     };
     app.set_draw_left(viewport.left);
     app.set_draw_top(viewport.top);
     app.set_draw_width(viewport.width);
     app.set_draw_height(viewport.height);
-    let scaling = if state.borrow().gpu_renderer {
-        "GPU fit"
-    } else {
-        "Lanczos fit"
-    };
     app.set_desktop_description(
         format!(
             "{} x {}  |  {scaling}",
@@ -404,6 +436,7 @@ fn tick_video(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
         app.set_remote_cursor_frame_width(frame.size.width as f32);
         state.source_size = Some(frame.size);
         state.frame = None;
+        state.assembled_at = None;
         state.frame_number += 1;
         if state.gpu_renderer {
             state.gpu_frame = Some(frame);
@@ -429,11 +462,12 @@ fn tick_video(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     let changed = frame.is_some() || gpu_changed;
     if let Some(frame) = frame {
         let mut state = state.borrow_mut();
-        let size_changed = state.source_size != Some(frame.size);
-        app.set_remote_cursor_frame_width(frame.size.width as f32);
-        state.source_size = Some(frame.size);
+        let size_changed = state.source_size != Some(frame.source);
+        app.set_remote_cursor_frame_width(frame.source.width as f32);
+        state.source_size = Some(frame.source);
         state.gpu_frame = None;
-        state.frame = Some(frame);
+        state.frame = Some(frame.image);
+        state.assembled_at = frame.assembled_at;
         state.frame_number += 1;
         if size_changed {
             guide(app, state.source_size);
@@ -467,9 +501,12 @@ fn tick_video(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
         let valid = {
             let state = state.borrow();
             rendered.generation == state.generation
-                && !state.gpu_renderer
+                && state.gpu_frame.is_none()
                 && rendered.ticket <= state.ticket
                 && state.viewport == Some(rendered.viewport)
+                && state
+                    .image_frame_number
+                    .is_none_or(|number| rendered.frame_number >= number)
         };
         if valid {
             let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(
@@ -479,9 +516,13 @@ fn tick_video(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
             pixels.make_mut_bytes().copy_from_slice(&rendered.rgba);
             app.set_frame_image(slint::Image::from_rgba8(pixels));
             let mut state = state.borrow_mut();
-            if rendered.frame_number != state.last_displayed_frame {
+            state.image_frame_number = Some(rendered.frame_number);
+            state.image_assembled_at = rendered.assembled_at;
+            if !state.gpu_renderer && rendered.frame_number != state.last_displayed_frame {
                 state.last_displayed_frame = rendered.frame_number;
-                state.monitor.displayed();
+                state
+                    .monitor
+                    .presented(Instant::now(), rendered.assembled_at);
             }
         }
     }
@@ -495,11 +536,14 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
         let session = state.session.take();
         state.generation += 1;
         state.frame = None;
+        state.assembled_at = None;
         state.gpu_frame = None;
         state.source_size = None;
         state.viewport = None;
         state.monitor = Monitor::new(Instant::now());
         state.frame_number = 0;
+        state.image_frame_number = None;
+        state.image_assembled_at = None;
         state.last_displayed_frame = 0;
         state.connection_credentials = None;
         state.reconnect = None;
@@ -575,11 +619,14 @@ fn start_connection(
     let reconnect_credentials = credentials.clone();
     state.generation += 1;
     state.frames = Arc::new(Mutex::new(None));
+    state.assembled_at = None;
     state.gpu_frame = None;
     app.set_remote_cursor_ready(false);
     app.set_remote_cursor_hidden(false);
     state.monitor = Monitor::new(Instant::now());
     state.frame_number = 0;
+    state.image_frame_number = None;
+    state.image_assembled_at = None;
     state.last_displayed_frame = 0;
     state.clipboard = native::Watcher::default();
     state.pending_clipboard = None;
@@ -600,9 +647,20 @@ fn start_connection(
         generation: state.generation,
     };
     let session = Session::start(request, events.clone(), state.frames.clone())?;
-    let weak = Arc::new(Mutex::new(app.as_weak()));
+    session.set_frame_notifier(state.frame_notifier.clone())?;
+    state.connection_profile = Some(profile);
+    state.connection_credentials = Some(reconnect_credentials);
+    state.session = Some(session);
+    app.set_error_text("".into());
+    app.set_connecting(true);
+    app.set_status("Verifying and connecting...".into());
+    Ok(())
+}
+
+fn video_frame_notifier(app: &App) -> FrameNotifier {
+    let weak = Mutex::new(app.as_weak());
     let queued = Arc::new(AtomicBool::new(false));
-    session.set_frame_notifier(Arc::new(move || {
+    Arc::new(move || {
         if queued.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -621,14 +679,7 @@ fn start_connection(
         {
             queued.store(false, Ordering::Release);
         }
-    }))?;
-    state.connection_profile = Some(profile);
-    state.connection_credentials = Some(reconnect_credentials);
-    state.session = Some(session);
-    app.set_error_text("".into());
-    app.set_connecting(true);
-    app.set_status("Verifying and connecting...".into());
-    Ok(())
+    })
 }
 
 fn apply_streaming(
@@ -864,6 +915,12 @@ fn stream_form(app: &App, settings: StreamSettings) {
     app.set_jpeg_quality(f32::from(settings.jpeg_quality));
     app.set_manual_bandwidth(settings.target_kbps != 0);
     app.set_manual_hevc_bitrate(settings.hevc_bitrate_bps != 0);
+    app.set_planar_fit(settings.planar_fit);
+    app.set_hevc_color_index(match settings.hevc_hardware_420 {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    });
     app.set_hevc_mbps(
         if settings.hevc_bitrate_bps == 0 {
             "60".to_owned()
@@ -917,6 +974,21 @@ fn read_stream_form(app: &App) -> Result<StreamSettings> {
             parse_hevc_bitrate_mbps(&app.get_hevc_mbps())?
         } else {
             0
+        },
+        planar_fit: encoding.is_hevc() && app.get_planar_fit(),
+        hevc_hardware_420: if encoding.is_hevc() {
+            match app.get_hevc_color_index() {
+                0 => None,
+                1 => Some(true),
+                2 => Some(false),
+                _ => {
+                    return Err(Error::Configuration(
+                        "Choose a supported HEVC color mode".into(),
+                    ));
+                }
+            }
+        } else {
+            None
         },
         max_fps: app
             .get_max_fps()
@@ -1212,7 +1284,22 @@ pub fn run(
     };
     let path = directory.join("settings.json");
     let settings = Settings::load(&path)?;
+    let auto_420 = maccanvas::render::gpu::automatic_hevc_420();
+    let mut readback_requested = !maccanvas::render::gpu::direct_sharing_enabled(auto_420);
+    if !readback_requested
+        && let Err(error) = slint::BackendSelector::new()
+            .require_opengl_with_version(3, 3)
+            .select()
+    {
+        audit.event(
+            "media.hevc.presentation.fallback",
+            Level::Info,
+            json!({"media.presentation":"gpu_readback","error.message":error.to_string()}),
+        )?;
+        readback_requested = true;
+    }
     let app = App::new().map_err(|error| Error::Display(error.to_string()))?;
+    app.set_automatic_hevc_420(auto_420);
     app.set_dark_theme(match preview_theme {
         Some(dark) => dark,
         None => theme::system_dark()?,
@@ -1265,6 +1352,7 @@ pub fn run(
     stream_summary(&app, settings.streaming);
     guide(&app, None);
     let (events, receiver) = mpsc::channel::<(u64, Event)>();
+    let frame_notifier = video_frame_notifier(&app);
     let state = Rc::new(RefCell::new(State {
         settings,
         path,
@@ -1288,11 +1376,13 @@ pub fn run(
         generation: 0,
         frames: Arc::new(Mutex::new(None)),
         frame: None,
+        assembled_at: None,
         gpu_frame: None,
         gpu_renderer: false,
         source_size: None,
         viewport: None,
-        renderer: Renderer::new(),
+        renderer: Renderer::with_notifier(Some(frame_notifier.clone())),
+        frame_notifier,
         ticket: 0,
         layout: (0.0, 0.0, 0.0),
         buttons: 0,
@@ -1304,6 +1394,8 @@ pub fn run(
         modifiers: [false; 4],
         monitor: Monitor::new(Instant::now()),
         frame_number: 0,
+        image_frame_number: None,
+        image_assembled_at: None,
         last_displayed_frame: 0,
         theme_checked: Instant::now(),
         updater,
@@ -1311,7 +1403,6 @@ pub fn run(
     let render_state = state.clone();
     let render_app = app.as_weak();
     let mut shared_gpu: Option<maccanvas::render::gpu::interop::Interop> = None;
-    let readback_requested = !maccanvas::render::gpu::direct_sharing_enabled();
     let mut sharing_failed = readback_requested;
     let mut sharing_reported = false;
     let mut fallback_image: Option<(Arc<maccanvas::render::gpu::nvdec::Frame>, slint::Image)> =
@@ -1327,9 +1418,15 @@ pub fn run(
                     json!({"media.renderer":if matches!(api, slint::GraphicsAPI::NativeOpenGL { .. }) { "opengl" } else { "software" }}));
             }
             slint::RenderingState::BeforeRendering => {
-                let (frame, generation, number, has_frame) = {
+                let (frame, generation, number, assembled_at) = {
                     let state = render_state.borrow();
-                    (state.gpu_frame.clone(), state.generation, state.frame_number, state.source_size.is_some())
+                    let number = if state.gpu_frame.is_some() {
+                        Some(state.frame_number)
+                    } else {
+                        state.image_frame_number
+                    };
+                    let assembled_at = if state.gpu_frame.is_some() { None } else { state.image_assembled_at };
+                    (state.gpu_frame.clone(), state.generation, number, assembled_at)
                 };
                 if generation != render_generation {
                     shared_gpu = None;
@@ -1394,15 +1491,15 @@ pub fn run(
                         }
                     }
                 }
-                presented = has_frame.then_some((generation, number));
+                presented = number.map(|number| (generation, number, assembled_at));
             }
             slint::RenderingState::AfterRendering => {
                 if let Some(interop) = shared_gpu.as_mut() { interop.finish(); }
-                if let Some((generation, number)) = presented.take() {
+                if let Some((generation, number, assembled_at)) = presented.take() {
                     let mut state = render_state.borrow_mut();
                     if state.generation == generation && state.last_displayed_frame != number {
                         state.last_displayed_frame = number;
-                        state.monitor.displayed();
+                        state.monitor.presented(Instant::now(), assembled_at);
                     }
                 }
             }
@@ -2216,6 +2313,9 @@ pub fn run(
                         if let Some(decoder) = match counters.decoder.load(Ordering::Relaxed) {
                             1 => Some("NVIDIA NVDEC"),
                             2 => Some("D3D11"),
+                            5 => Some("D3D11 4:2:0"),
+                            3 => Some("CPU decode"),
+                            4 => Some("FFmpeg CPU"),
                             _ => None,
                         } {
                             format!("{} | {decoder}", encoding_name(counters.encoding.load(Ordering::Relaxed))).into()
@@ -2238,8 +2338,12 @@ pub fn run(
                             .map(|(download, upload)| TrafficBar { download, upload })
                             .collect::<Vec<_>>();
                         app.set_traffic(ModelRc::from(Rc::new(VecModel::from(bars))));
-                        if now.saturating_duration_since(state.network_logged) >= Duration::from_secs(60) {
+                        let summary_interval = if counters.encoding.load(Ordering::Relaxed)
+                            == maccanvas::apple_hps::COUNTER_ENCODING { 5 } else { 60 };
+                        if now.saturating_duration_since(state.network_logged) >= Duration::from_secs(summary_interval) {
                             if state.session.is_some() {
+                                let video = state.session.as_ref().is_some_and(Session::uses_hevc)
+                                    .then(|| state.monitor.video_summary(&counters, now));
                                 state.audit.event("application.network.summary", Level::Info, json!({
                                     "network.protocol.name":"rfb+ssh",
                                     "vnc.session.generation":state.generation,
@@ -2248,6 +2352,9 @@ pub fn run(
                                     "network.receive.bits_per_second":sample.download_bps,
                                     "network.send.bits_per_second":sample.upload_bps,
                                     "rfb.displayed.fps":sample.fps, "rfb.encoding":counters.encoding.load(Ordering::Relaxed),
+                                    "media.presentation":video,
+                                    "media.viewport.width":state.viewport.map(|view| view.pixels.width),
+                                    "media.viewport.height":state.viewport.map(|view| view.pixels.height),
                                 }))?;
                             }
                             state.network_logged = now;

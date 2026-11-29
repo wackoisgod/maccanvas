@@ -32,9 +32,14 @@ use crate::{
 use super::nvdec::Frame;
 
 unsafe extern "C" {
-    fn nhg_converter_new(device: *mut c_void, error: *mut c_char, capacity: usize) -> *mut c_void;
+    pub(super) fn nhg_converter_new(
+        device: *mut c_void,
+        nv12: i32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
     fn nhg_converter_free(converter: *mut c_void);
-    fn nhg_converter_frame(
+    pub(super) fn nhg_converter_frame(
         converter: *mut c_void,
         texture: *mut c_void,
         subresource: u32,
@@ -51,7 +56,7 @@ fn native(error: windows::core::Error) -> Error {
     Error::Display(format!("D3D11 HEVC: {error}"))
 }
 
-fn conversion_error(error: &[c_char; 512]) -> Error {
+pub(super) fn conversion_error(error: &[c_char; 512]) -> Error {
     Error::Display(format!(
         "D3D11 HEVC: {}",
         unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
@@ -88,7 +93,7 @@ impl Drop for Runtime {
     }
 }
 
-struct Converter(NonNull<c_void>);
+pub(super) struct Converter(pub(super) NonNull<c_void>);
 
 impl Drop for Converter {
     fn drop(&mut self) {
@@ -133,6 +138,7 @@ impl Decoder {
                 let mut error = [0; 512];
                 let converter = NonNull::new(nhg_converter_new(
                     device.as_raw(),
+                    0,
                     error.as_mut_ptr(),
                     error.len(),
                 ))

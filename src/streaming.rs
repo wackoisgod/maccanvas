@@ -130,6 +130,10 @@ pub struct StreamSettings {
     pub target_kbps: u32,
     pub hevc_bitrate_bps: u32,
     pub max_fps: u16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub planar_fit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hevc_hardware_420: Option<bool>,
 }
 
 impl Default for StreamSettings {
@@ -141,6 +145,8 @@ impl Default for StreamSettings {
             target_kbps: 0,
             hevc_bitrate_bps: 0,
             max_fps: 60,
+            planar_fit: false,
+            hevc_hardware_420: None,
         }
     }
 }
@@ -148,7 +154,9 @@ impl Default for StreamSettings {
 impl StreamSettings {
     pub fn requires_reconnect(self, next: Self) -> bool {
         self.encoding.requires_reconnect(next.encoding)
-            || (self.encoding.is_hevc() && self.hevc_bitrate_bps != next.hevc_bitrate_bps)
+            || (self.encoding.is_hevc()
+                && (self.hevc_bitrate_bps != next.hevc_bitrate_bps
+                    || self.hevc_hardware_420 != next.hevc_hardware_420))
     }
 
     pub fn validate_authentication(self, authentication: crate::profiles::AuthMode) -> Result<()> {
@@ -162,6 +170,11 @@ impl StreamSettings {
     }
 
     pub fn validate(self) -> Result<()> {
+        if !self.encoding.is_hevc() && (self.planar_fit || self.hevc_hardware_420 == Some(true)) {
+            return Err(Error::Configuration(
+                "The selected video options require HEVC".into(),
+            ));
+        }
         if self.encoding.is_hevc() && self.target_kbps != 0 {
             return Err(Error::Configuration(
                 "Use the HEVC bitrate ceiling instead of the VNC request-bandwidth target".into(),
@@ -377,6 +390,28 @@ mod tests {
             "4294.967296",
         ] {
             assert!(parse_hevc_bitrate_mbps(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn hevc_color_settings_keep_auto_and_explicit_choices_distinct() {
+        let auto = StreamSettings::default();
+        assert_eq!(auto.hevc_hardware_420, None);
+        assert!(
+            serde_json::to_value(auto)
+                .unwrap()
+                .get("hevc_hardware_420")
+                .is_none()
+        );
+        for explicit in [false, true] {
+            let json = format!(r#"{{"hevc_hardware_420":{explicit}}}"#);
+            let settings: StreamSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.hevc_hardware_420, Some(explicit));
+            assert_eq!(
+                serde_json::to_value(settings).unwrap()["hevc_hardware_420"],
+                explicit
+            );
+            assert!(auto.requires_reconnect(settings));
         }
     }
 

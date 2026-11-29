@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use serde::Serialize;
 use windows::{
     Win32::{
@@ -28,6 +30,7 @@ use windows::{
 use crate::error::{Error, Result};
 use crate::geometry::Extent;
 
+mod ffmpeg;
 pub mod interop;
 pub mod mf;
 pub mod nvdec;
@@ -38,9 +41,9 @@ const HEVC_MAIN10_444: GUID = GUID::from_u128(0x0dabeffa_4458_4602_bc03_0795659d
 fn preference(value: Option<&str>) -> Result<bool> {
     match value {
         None | Some("auto") | Some("d3d11") | Some("nvdec") => Ok(true),
-        Some("software") => Ok(false),
+        Some("software" | "ffmpeg") => Ok(false),
         _ => Err(Error::Configuration(
-            "MACCANVAS_VIDEO_DECODER must be auto, d3d11, nvdec, or software".into(),
+            "MACCANVAS_VIDEO_DECODER must be auto, d3d11, nvdec, software, or ffmpeg".into(),
         )),
     }
 }
@@ -58,12 +61,49 @@ pub fn hardware_enabled() -> Result<bool> {
     preference(value.as_deref())
 }
 
-fn sharing_preference(value: Option<&str>) -> bool {
-    value == Some("shared")
+fn sharing_preference(value: Option<&str>, automatic: bool) -> bool {
+    match value {
+        Some("shared") => true,
+        None => automatic,
+        _ => false,
+    }
 }
 
-pub fn direct_sharing_enabled() -> bool {
-    sharing_preference(std::env::var("MACCANVAS_GPU_PRESENTATION").ok().as_deref())
+pub fn direct_sharing_enabled(automatic: bool) -> bool {
+    sharing_preference(
+        std::env::var("MACCANVAS_GPU_PRESENTATION").ok().as_deref(),
+        automatic,
+    )
+}
+
+fn tested_radeon_420(adapter: &Adapter, windows_adapter: u64) -> bool {
+    adapter.luid == windows_adapter
+        && adapter.vendor_id == 0x1002
+        && adapter.device_id == 0x1586
+        && adapter.hevc_420
+        && !adapter.hevc_444
+        && adapter.error.is_none()
+}
+
+pub fn automatic_hevc_420() -> bool {
+    if !matches!(
+        std::env::var("MACCANVAS_VIDEO_DECODER").as_deref(),
+        Err(std::env::VarError::NotPresent) | Ok("auto")
+    ) {
+        return false;
+    }
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        windows_adapter_luid()
+            .ok()
+            .zip(adapters().ok())
+            .is_some_and(|(preferred, adapters)| {
+                adapters.iter().any(|adapter| {
+                    tested_radeon_420(adapter, preferred)
+                        && native_hevc::FfmpegD3d11Decoder::new(adapter.index).is_ok()
+                })
+            })
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -94,6 +134,9 @@ fn candidate_order(
     requested: Option<&str>,
     windows_adapter: Option<u64>,
 ) -> Vec<Candidate> {
+    if matches!(requested, Some("software" | "ffmpeg")) {
+        return Vec::new();
+    }
     let mut candidates = Vec::new();
     if matches!(requested, None | Some("auto")) {
         if let Some(adapter) = adapters.iter().find(|adapter| {
@@ -114,7 +157,7 @@ fn candidate_order(
         }
         return candidates;
     }
-    if requested != Some("d3d11") && requested != Some("software") {
+    if requested != Some("d3d11") {
         candidates.extend(
             adapters
                 .iter()
@@ -128,7 +171,7 @@ fn candidate_order(
                 }),
         );
     }
-    if requested != Some("nvdec") && requested != Some("software") {
+    if requested != Some("nvdec") {
         for vendors in [&[0x8086, 0x1002][..], &[0x10de][..]] {
             candidates.extend(
                 adapters
@@ -204,9 +247,21 @@ pub fn candidates() -> Result<Vec<Candidate>> {
 pub enum Decoder {
     Nvdec(nvdec::Decoder),
     D3d11(mf::Decoder),
+    D3d11Main(ffmpeg::Decoder),
 }
 
 impl Decoder {
+    pub fn hevc_420() -> Result<(Self, String)> {
+        let preferred = windows_adapter_luid()?;
+        let adapter = adapters()?.into_iter().find(|adapter| {
+            adapter.luid == preferred && adapter.hevc_420 && adapter.error.is_none()
+        }).ok_or_else(|| Error::Configuration(
+            "Windows' selected GPU does not support HEVC 4:2:0 hardware decoding. Choose Standard HEVC in Quality to reconnect.".into(),
+        ))?;
+        let decoder = ffmpeg::Decoder::new(adapter.index)?;
+        Ok((Self::D3d11Main(decoder), adapter.name))
+    }
+
     pub fn new(candidate: &Candidate, size: Extent) -> Result<Self> {
         match candidate.backend {
             Backend::Nvdec => nvdec::Decoder::new(candidate.index).map(Self::Nvdec),
@@ -222,6 +277,7 @@ impl Decoder {
         match self {
             Self::Nvdec(decoder) => decoder.push(data, timestamp),
             Self::D3d11(decoder) => decoder.push(data, timestamp),
+            Self::D3d11Main(decoder) => decoder.push(data, timestamp),
         }
     }
 
@@ -229,6 +285,10 @@ impl Decoder {
         match self {
             Self::Nvdec(decoder) => decoder.reset(),
             Self::D3d11(decoder) => decoder.reset(),
+            Self::D3d11Main(decoder) => {
+                decoder.reset();
+                Ok(())
+            }
         }
     }
 
@@ -236,6 +296,7 @@ impl Decoder {
         match self {
             Self::Nvdec(_) => 1,
             Self::D3d11(_) => 2,
+            Self::D3d11Main(_) => 5,
         }
     }
 }
@@ -254,10 +315,21 @@ pub fn report() -> Result<serde_json::Value> {
             })
         })
         .collect::<Vec<_>>();
+    let ffmpeg = requested.as_deref() == Some("ffmpeg");
+    let software_error = if ffmpeg {
+        native_hevc::FfmpegDecoder::check_available()
+            .err()
+            .map(|error| error.to_string())
+    } else {
+        None
+    };
     Ok(serde_json::json!({
-        "hardware_enabled":hardware_enabled()?,"software_decoder":"libde265",
+        "hardware_enabled":hardware_enabled()?,"software_decoder":if ffmpeg {"ffmpeg"} else {"libde265"},
+        "software_decoder_error":software_error,
         "selection_policy":if matches!(requested.as_deref(), None | Some("auto")) {"windows"} else {"explicit_decoder_override"},
         "adapters":adapters,"hardware_decoders":hardware,
+        "automatic_hevc_420":automatic_hevc_420(),
+        "automatic_direct_gpu_presentation":direct_sharing_enabled(automatic_hevc_420()),
     }))
 }
 
@@ -590,11 +662,24 @@ mod tests {
     }
 
     #[test]
-    fn unverified_direct_sharing_is_never_the_default() {
-        assert!(!super::sharing_preference(None));
-        assert!(!super::sharing_preference(Some("readback")));
-        assert!(!super::sharing_preference(Some("unknown")));
-        assert!(super::sharing_preference(Some("shared")));
+    fn direct_sharing_follows_the_tested_default_and_honors_overrides() {
+        assert!(!super::sharing_preference(None, false));
+        assert!(super::sharing_preference(None, true));
+        assert!(!super::sharing_preference(Some("readback"), true));
+        assert!(super::sharing_preference(Some("shared"), false));
+    }
+
+    #[test]
+    fn automatic_420_requires_the_tested_windows_selected_radeon() {
+        let mut radeon = adapter(0, 0x1002, false);
+        radeon.device_id = 0x1586;
+        assert!(super::tested_radeon_420(&radeon, 0));
+        assert!(!super::tested_radeon_420(&radeon, 1));
+        radeon.hevc_420 = false;
+        assert!(!super::tested_radeon_420(&radeon, 0));
+        radeon.hevc_420 = true;
+        radeon.device_id = 1;
+        assert!(!super::tested_radeon_420(&radeon, 0));
     }
 
     #[test]

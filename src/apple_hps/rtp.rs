@@ -69,6 +69,7 @@ pub(super) struct Loss {
 pub(super) struct Unit {
     pub annex_b: Vec<u8>,
     pub timestamp: i64,
+    pub assembled_at: Instant,
     pub random_access: bool,
 }
 
@@ -78,6 +79,7 @@ pub(super) struct Assembler {
     previous: Option<u64>,
     lost: Option<Loss>,
     donl: Option<bool>,
+    force_no_donl: bool,
 }
 
 impl Assembler {
@@ -88,11 +90,24 @@ impl Assembler {
             previous: None,
             lost: None,
             donl: None,
+            force_no_donl: false,
         }
     }
 
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = if self.force_no_donl {
+            Self::without_donl()
+        } else {
+            Self::new()
+        };
+    }
+
+    pub fn without_donl() -> Self {
+        Self {
+            donl: Some(false),
+            force_no_donl: true,
+            ..Self::new()
+        }
     }
 
     pub fn pending(&self) -> usize {
@@ -111,6 +126,14 @@ impl Assembler {
             return Ok(());
         }
         let nal_type = (packet.payload[0] >> 1) & 63;
+        if nal_type == 48 && self.force_no_donl {
+            for nal in aggregation(&packet.payload, 2)? {
+                let kind = (nal[0] >> 1) & 63;
+                if matches!(kind, 32..=34) {
+                    self.parameters.insert(kind, nal);
+                }
+            }
+        }
         if matches!(nal_type, 32..=34) && self.donl.is_some() {
             let prefix = if self.donl == Some(true) { 4 } else { 2 };
             if packet.payload.len() < prefix {
@@ -272,7 +295,9 @@ impl Assembler {
                 .values()
                 .map(|packet| packet.payload.as_slice())
                 .collect();
-            if let Some(aggregate) = packets.iter().find(|packet| (packet[0] >> 1) & 63 == 48) {
+            if !self.force_no_donl
+                && let Some(aggregate) = packets.iter().find(|packet| (packet[0] >> 1) & 63 == 48)
+            {
                 self.donl = Some(detect_donl(aggregate)?);
             }
             let nalus = match depacketize(packets.into_iter(), self.donl.unwrap_or(true)) {
@@ -322,6 +347,7 @@ impl Assembler {
             output.push(Unit {
                 annex_b,
                 timestamp: i64::from(timestamp),
+                assembled_at: now,
                 random_access,
             });
         }
@@ -489,6 +515,28 @@ mod tests {
             marker: true,
             payload: vec![2, 1, 0, 0, 128],
         }
+    }
+
+    #[test]
+    fn single_picture_hevc_keeps_no_donl_framing_after_encoder_restart() {
+        let now = Instant::now();
+        let mut assembler = Assembler::without_donl();
+        assembler.reset();
+        let mut start = picture(10, 100);
+        start.marker = false;
+        start.payload = vec![98, 1, 0x80 | 19, 0x80, 0x55];
+        let mut end = picture(11, 100);
+        end.payload = vec![98, 1, 0x40 | 19, 0x34, 0x12];
+        assembler.push(start, now).unwrap();
+        assembler.push(end, now).unwrap();
+        let units = assembler.ready(now + Duration::from_millis(4)).unwrap();
+        assert_eq!(assembler.donl(), Some(false));
+        assert_eq!(units.len(), 1);
+        assert!(units[0].random_access);
+        assert_eq!(
+            units[0].annex_b,
+            [0, 0, 0, 1, 38, 1, 0x80, 0x55, 0x34, 0x12]
+        );
     }
 
     #[test]

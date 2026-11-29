@@ -1,4 +1,7 @@
 use crate::{DecodedFrame, Error, Result, ffi, validate_dimensions};
+use fast_image_resize::{
+    FilterType, ImageView, ResizeAlg, ResizeOptions, Resizer, images::TypedImage, pixels::U8,
+};
 
 mod sse2;
 
@@ -9,16 +12,62 @@ struct Plane<'a> {
     stride: usize,
 }
 
+// Each row exposed here contains exactly `width` initialized 8-bit pixels.
+unsafe impl ImageView for Plane<'_> {
+    type Pixel = U8;
+
+    fn width(&self) -> u32 {
+        self.width as u32
+    }
+    fn height(&self) -> u32 {
+        self.height as u32
+    }
+
+    fn iter_rows(&self, start_row: u32) -> impl Iterator<Item = &[Self::Pixel]> {
+        const { assert!(size_of::<U8>() == 1 && align_of::<U8>() == 1) };
+        (start_row as usize..self.height).map(|row| {
+            let bytes = &self.data[row * self.stride..row * self.stride + self.width];
+            // U8 is a byte pixel with no invalid bit patterns.
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<U8>(), bytes.len()) }
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PlanarScaler {
+    resizer: Resizer,
+    planes: [Vec<u8>; 3],
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct PlanarFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pts: i64,
+    pub chroma_shift: u32,
+    pub full_range: u32,
+    pub planes: [*const u8; 3],
+    pub strides: [i32; 3],
+}
+
 fn plane(image: &ffi::Image, channel: i32) -> Result<Plane<'_>> {
     let width = unsafe { ffi::de265_get_image_width(image, channel) };
     let height = unsafe { ffi::de265_get_image_height(image, channel) };
-    if width <= 0 || height <= 0 {
-        return Err(Error::InvalidInput("native plane has invalid dimensions"));
-    }
-    validate_dimensions(width as u32, height as u32)?;
     let mut stride = 0;
     let data = unsafe { ffi::de265_get_image_plane(image, channel, &mut stride) };
-    if data.is_null() || stride < width {
+    unsafe { borrowed_plane(data, width as u32, height as u32, stride) }
+}
+
+// The decoder must hold the indicated allocation for the lifetime of the plane.
+unsafe fn borrowed_plane<'a>(
+    data: *const u8,
+    width: u32,
+    height: u32,
+    stride: i32,
+) -> Result<Plane<'a>> {
+    validate_dimensions(width, height)?;
+    if data.is_null() || stride < width as i32 {
         return Err(Error::InvalidInput(
             "native plane is missing or has an invalid stride",
         ));
@@ -59,6 +108,93 @@ pub fn copy_frame(image: &ffi::Image) -> Result<DecodedFrame> {
     let y = plane(image, 0)?;
     let cb = plane(image, 1)?;
     let cr = plane(image, 2)?;
+    let full_range = unsafe { ffi::de265_get_image_full_range_flag(image) } != 0;
+    let pts = unsafe { ffi::de265_get_image_PTS(image) };
+    convert_frame(y, cb, cr, shift, full_range, pts)
+}
+
+/// The FFmpeg decoder must keep the frame's plane allocations valid while this call runs.
+pub(crate) unsafe fn copy_planar_frame(
+    frame: &PlanarFrame,
+    fit: Option<((u32, u32), &mut PlanarScaler)>,
+) -> Result<DecodedFrame> {
+    if frame.chroma_shift > 1 {
+        return Err(Error::InvalidInput("unexpected decoded chroma subsampling"));
+    }
+    let shift = frame.chroma_shift as usize;
+    let chroma_width = frame.width.div_ceil(1 << shift);
+    let chroma_height = frame.height.div_ceil(1 << shift);
+    let y =
+        unsafe { borrowed_plane(frame.planes[0], frame.width, frame.height, frame.strides[0])? };
+    let cb = unsafe {
+        borrowed_plane(
+            frame.planes[1],
+            chroma_width,
+            chroma_height,
+            frame.strides[1],
+        )?
+    };
+    let cr = unsafe {
+        borrowed_plane(
+            frame.planes[2],
+            chroma_width,
+            chroma_height,
+            frame.strides[2],
+        )?
+    };
+    if let Some(((width, height), scaler)) = fit
+        && shift == 0
+        && width < frame.width
+        && height < frame.height
+    {
+        const MAX_SMALL_VIEW_PIXELS: u64 = 640_000;
+        validate_dimensions(width, height)?;
+        if u64::from(width) * u64::from(height) <= MAX_SMALL_VIEW_PIXELS {
+            // Only the measured small-window case uses the planar resize. Reuse the
+            // three destination allocations and read the codec's padded rows directly.
+            let count = width as usize * height as usize;
+            let options =
+                ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+            for (input, output) in [y, cb, cr].into_iter().zip(&mut scaler.planes) {
+                output
+                    .try_reserve_exact(count.saturating_sub(output.len()))
+                    .map_err(|_| Error::AllocationFailed)?;
+                output.resize(count, 0);
+                let mut target = TypedImage::<U8>::from_buffer(width, height, output)
+                    .map_err(|error| Error::Ffmpeg(error.to_string()))?;
+                scaler
+                    .resizer
+                    .resize_typed(&input, &mut target, &options)
+                    .map_err(|error| Error::Ffmpeg(error.to_string()))?;
+            }
+            let compact = |data| Plane {
+                data,
+                width: width as usize,
+                height: height as usize,
+                stride: width as usize,
+            };
+            let [y, cb, cr] = &scaler.planes;
+            return convert_frame(
+                compact(y),
+                compact(cb),
+                compact(cr),
+                0,
+                frame.full_range != 0,
+                frame.pts,
+            );
+        }
+    }
+    convert_frame(y, cb, cr, shift, frame.full_range != 0, frame.pts)
+}
+
+fn convert_frame(
+    y: Plane<'_>,
+    cb: Plane<'_>,
+    cr: Plane<'_>,
+    shift: usize,
+    full_range: bool,
+    pts: i64,
+) -> Result<DecodedFrame> {
     let chroma_width = y.width.div_ceil(1 << shift);
     let chroma_height = y.height.div_ceil(1 << shift);
     if cb.width != chroma_width
@@ -70,7 +206,6 @@ pub fn copy_frame(image: &ffi::Image) -> Result<DecodedFrame> {
             "native chroma dimensions do not match luma",
         ));
     }
-    let full_range = unsafe { ffi::de265_get_image_full_range_flag(image) } != 0;
     let matrix = Matrix::new(full_range);
     let bytes = y.width * y.height * 4;
     let mut rgba = Vec::new();
@@ -91,7 +226,7 @@ pub fn copy_frame(image: &ffi::Image) -> Result<DecodedFrame> {
         );
     }
     Ok(DecodedFrame {
-        pts: unsafe { ffi::de265_get_image_PTS(image) },
+        pts,
         width: y.width as u32,
         height: y.height as u32,
         rgba,

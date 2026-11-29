@@ -6,6 +6,7 @@ mod crypto;
 pub mod cursor;
 mod offers;
 mod rtp;
+mod software;
 #[cfg(test)]
 mod tests;
 
@@ -38,18 +39,19 @@ use control::{Channel, Notice};
 use crypto::{Packet, Srtcp, Srtp, SrtpSender};
 use offers::Offers;
 use rtp::Assembler;
+use software::SoftwareDecoder;
 
 pub const COUNTER_ENCODING: i32 = -26_500;
 
 pub enum Frame {
-    Software(Framebuffer),
+    Software(crate::session::SoftwareFrame),
     Gpu(Arc<crate::render::gpu::nvdec::Frame>),
 }
 
 impl Frame {
     pub fn size(&self) -> Extent {
         match self {
-            Self::Software(frame) => frame.size,
+            Self::Software(frame) => frame.source,
             Self::Gpu(frame) => frame.size,
         }
     }
@@ -152,9 +154,13 @@ pub struct Client {
     configuration: Zeroizing<Vec<u8>>,
     receiver: Srtp,
     feedback: Srtcp,
+    audio_feedback: Option<Srtcp>,
     heartbeat: SrtpSender,
-    decoder: native_hevc::Decoder,
+    software: Option<SoftwareDecoder>,
+    software_backend: software::Backend,
     hardware: Option<crate::render::gpu::Decoder>,
+    hevc_420: bool,
+    hardware_errors: u8,
     assembler: Assembler,
     counters: Arc<Counters>,
     scope: Scope,
@@ -180,6 +186,10 @@ pub struct Client {
     hevc_bitrate_bps: u32,
     last_recovery: Instant,
     decoded: u64,
+    software_decoded: u64,
+    software_decode_micros: u64,
+    software_overloads: u64,
+    software_waiting_for_keyframe: bool,
     rejected: u64,
     warned: HashSet<i32>,
     alternate_bank: bool,
@@ -201,6 +211,29 @@ impl Client {
         settings.validate()?;
         if !settings.encoding.is_hevc() {
             return Err(failed("choose an HEVC streaming preset"));
+        }
+        let software_backend = software::Backend::selected();
+        let automatic = settings.hevc_hardware_420.is_none()
+            && prefer_hardware
+            && crate::render::gpu::automatic_hevc_420();
+        let mut hardware = None;
+        if settings.hevc_hardware_420.unwrap_or(automatic) {
+            match crate::render::gpu::Decoder::hevc_420() {
+                Ok((decoder, name)) => {
+                    scope.event("media.hevc.hardware.selected", Level::Info,
+                        json!({"media.decoder":"d3d11va","media.chroma":"4:2:0","media.decoder.automatic":automatic,"gpu.adapter.name":name}))?;
+                    hardware = Some(decoder);
+                }
+                Err(error) if automatic => scope.event(
+                    "media.hevc.hardware.unavailable", Level::Info,
+                    json!({"media.decoder":"d3d11va","media.chroma":"4:2:0","error.message":error.to_string()}),
+                )?,
+                Err(error) => return Err(error),
+            }
+        }
+        let hevc_420 = hardware.is_some();
+        if !hevc_420 {
+            software_backend.check()?;
         }
         let sixty_fps = settings.encoding == Encoding::Hevc60;
         let peer = stream.inner.peer_addr()?;
@@ -247,18 +280,36 @@ impl Client {
                 None
             }
         };
-        let offers = Offers::new(converter.is_some(), settings.hevc_bitrate_bps)?;
+        let offers = if hevc_420 {
+            Offers::hevc_420(converter.is_some(), settings.hevc_bitrate_bps)?
+        } else {
+            Offers::new(converter.is_some(), settings.hevc_bitrate_bps)?
+        };
         let configuration = offers.configuration(sixty_fps)?;
-        scope.critical("media.hevc.offer.requested",Level::Info,json!({"media.codec.name":"hevc","media.tiles_per_frame":1,"media.requested_fps":if sixty_fps{60}else{30},"media.bitrate.requested_bps":settings.hevc_bitrate_bps}))?;
+        scope.critical("media.hevc.offer.requested",Level::Info,json!({"media.codec.name":"hevc","media.tiles_per_frame":1,"media.chroma.requested":if hevc_420 {"4:2:0"} else {"4:4:4"},"media.requested_fps":if sixty_fps{60}else{30},"media.bitrate.requested_bps":settings.hevc_bitrate_bps}))?;
         let mut early = VecDeque::new();
         let mut early_bytes = 0;
         let mut buffer = [0; 65_536];
         let mut last_punch = Instant::now() - Duration::from_secs(1);
+        let mut last_startup_report = last_punch;
+        let mut feedback = Srtcp::new(&offers.video_send);
+        let mut audio_feedback = hevc_420.then(|| Srtcp::new(&offers.audio_send));
         let (canvas, layout) = control::wait_canvas(&mut channel, &configuration, || {
             if last_punch.elapsed() >= Duration::from_millis(100) {
                 send_udp(&control_socket, control_peer, &[0], &counters)?;
                 send_udp(&video_socket, video_peer, &[0], &counters)?;
                 last_punch = Instant::now();
+            }
+            if let Some(audio_feedback) = &mut audio_feedback
+                && last_startup_report.elapsed() >= Duration::from_secs(1)
+            {
+                let rr = audio_feedback.protect(&rtp::report(offers.audio_ssrc, None))?;
+                send_udp(&control_socket, control_peer, &rr, &counters)?;
+                let mut report = rtp::sender_report(offers.video_ssrc)?;
+                report.extend_from_slice(&rtp::report(offers.video_ssrc, None));
+                let rr = feedback.protect(&report)?;
+                send_udp(&video_socket, video_peer, &rr, &counters)?;
+                last_startup_report = Instant::now();
             }
             for _ in 0..256 {
                 match video_socket.recv_from(&mut buffer) {
@@ -294,15 +345,12 @@ impl Client {
                 "media.width":canvas.width,"media.height":canvas.height,
                 "media.requested_fps":if sixty_fps {60} else {30},
                 "server.video.port":video_port,"server.control.port":peer.port(),
-                "media.decoder":"libde265","media.curtain":false,
+                "media.decoder":if hevc_420 {"d3d11va"} else {software_backend.name()},"media.curtain":false,
             }),
         )?;
         let receiver = Srtp::new(&offers.video_receive);
-        let feedback = Srtcp::new(&offers.video_send);
         let heartbeat = SrtpSender::new(&offers.audio_send, offers.audio_ssrc);
-        let decoder = native_hevc::Decoder::new().map_err(failed)?;
-        let mut hardware = None;
-        if prefer_hardware && crate::render::gpu::hardware_enabled()? {
+        if !hevc_420 && prefer_hardware && crate::render::gpu::hardware_enabled()? {
             match crate::render::gpu::candidates() {
                 Ok(candidates) => {
                     for candidate in candidates {
@@ -341,10 +389,18 @@ impl Client {
             configuration,
             receiver,
             feedback,
+            audio_feedback,
             heartbeat,
-            decoder,
+            software: None,
+            software_backend,
             hardware,
-            assembler: Assembler::new(),
+            hevc_420,
+            hardware_errors: 0,
+            assembler: if hevc_420 {
+                Assembler::without_donl()
+            } else {
+                Assembler::new()
+            },
             counters,
             scope,
             scaled,
@@ -369,6 +425,10 @@ impl Client {
             hevc_bitrate_bps: settings.hevc_bitrate_bps,
             last_recovery: now - Duration::from_secs(1),
             decoded: 0,
+            software_decoded: 0,
+            software_decode_micros: 0,
+            software_overloads: 0,
+            software_waiting_for_keyframe: false,
             rejected: 0,
             warned: HashSet::new(),
             alternate_bank: false,
@@ -496,6 +556,15 @@ impl Client {
         self.watchdog.expect_picture(Instant::now());
         self.need_keyframe = true;
         self.pacer.clear();
+        self.software_waiting_for_keyframe = false;
+        if let Some(software) = &self.software {
+            software.reset()?;
+        }
+        if self.hevc_420
+            && let Some(hardware) = self.hardware.as_mut()
+        {
+            hardware.reset()?;
+        }
         if self.last_recovery.elapsed() < Duration::from_millis(300) {
             return Ok(());
         }
@@ -505,14 +574,14 @@ impl Client {
             Level::Warn,
             json!({"media.recovery.reason":reason}),
         )?;
-        self.decoder = native_hevc::Decoder::new().map_err(failed)?;
-        if let Some(hardware) = self.hardware.as_mut()
+        if !self.hevc_420
+            && let Some(hardware) = self.hardware.as_mut()
             && let Err(error) = hardware.reset()
         {
             self.scope.event(
                 "media.hevc.hardware.fallback",
                 Level::Warn,
-                json!({"media.decoder":"libde265","error.message":error.to_string()}),
+                json!({"media.decoder":self.software_backend.name(),"error.message":error.to_string()}),
             )?;
             self.hardware = None;
         }
@@ -531,7 +600,7 @@ impl Client {
             let hevc_kind = (first >> 1) & 63;
             let avc_kind = first & 31;
             if *first == 0x92 || (hevc_kind > 49 && matches!(avc_kind, 5 | 7 | 8 | 28)) {
-                if self.decoded != 0 || self.alternate_bank {
+                if self.hevc_420 || self.decoded != 0 || self.alternate_bank {
                     return Err(failed(
                         "the Mac selected H.264 instead of the required HEVC stream",
                     ));
@@ -544,6 +613,17 @@ impl Client {
             if packet.ssrc == selected {
                 self.highest = self.highest.max(packet.index);
                 self.assembler.push(packet, now)?;
+            } else if self.hevc_420
+                && packet
+                    .payload
+                    .first()
+                    .is_some_and(|byte| matches!((byte >> 1) & 63, 32..=34 | 48))
+            {
+                self.selected = Some(packet.ssrc);
+                self.highest = packet.index;
+                self.assembler.reset();
+                self.assembler.push(packet, now)?;
+                self.recovery("HEVC 4:2:0 encoder restarted")?;
             } else if self.last_frame.elapsed() > Duration::from_secs(2) {
                 self.selected = None;
                 self.selection_at = now + Duration::from_millis(400);
@@ -576,8 +656,11 @@ impl Client {
         self.receiver = Srtp::new(&self.offers.video_receive);
         self.feedback = Srtcp::new(&self.offers.video_send);
         self.heartbeat = SrtpSender::new(&self.offers.audio_send, self.offers.audio_ssrc);
-        self.decoder = native_hevc::Decoder::new().map_err(failed)?;
+        if let Some(software) = &self.software {
+            software.reset()?;
+        }
         self.assembler.reset();
+        self.software_waiting_for_keyframe = false;
         self.selected = None;
         self.candidates.clear();
         self.counts.clear();
@@ -591,50 +674,156 @@ impl Client {
         self.start_audio()
     }
 
-    fn decode_video(&mut self, unit: &rtp::Unit) -> Result<Vec<Frame>> {
+    fn decode_video(&mut self, unit: rtp::Unit) -> Result<()> {
         if let Some(hardware) = self.hardware.as_mut() {
             match hardware.push(&unit.annex_b, unit.timestamp) {
-                Ok(frames) => return Ok(frames.into_iter().map(Frame::Gpu).collect()),
+                Ok(frames) => {
+                    if !frames.is_empty() && self.hevc_420 {
+                        self.hardware_errors = 0;
+                        if self.decoded == 0 {
+                            self.scope.event("media.hevc.hardware.confirmed", Level::Info,
+                                json!({"media.decoder":"d3d11va","media.chroma":"4:2:0","media.surface":"nv12"}))?;
+                        }
+                    }
+                    self.counters
+                        .video_decoded
+                        .fetch_add(frames.len() as u64, Ordering::Relaxed);
+                    for frame in frames {
+                        self.publish_frame(Frame::Gpu(frame))?;
+                    }
+                    return Ok(());
+                }
+                Err(error) if self.hevc_420 => {
+                    self.hardware_errors += 1;
+                    if self.hardware_errors >= 3 {
+                        return Err(failed(format!(
+                            "HEVC 4:2:0 hardware decoding failed: {error}. Choose Standard HEVC in Quality to reconnect."
+                        )));
+                    }
+                    self.recovery(&error.to_string())?;
+                    return Ok(());
+                }
                 Err(error) => {
                     self.scope.event(
                         "media.hevc.hardware.fallback",
                         Level::Warn,
-                        json!({"media.decoder":"libde265","error.message":error.to_string()}),
+                        json!({"media.decoder":self.software_backend.name(),"error.message":error.to_string()}),
                     )?;
                     self.hardware = None;
-                    self.decoder = native_hevc::Decoder::new().map_err(failed)?;
                     self.need_keyframe = !unit.random_access;
                     if self.need_keyframe {
                         self.request_keyframe()?;
-                        return Ok(Vec::new());
+                        return Ok(());
                     }
                 }
             }
         }
-        self.decoder
-            .push(&unit.annex_b, unit.timestamp)
-            .map_err(failed)?
-            .into_iter()
-            .map(|frame| {
-                let size = Extent::new(frame.width, frame.height)?;
-                if frame.rgba.len() != size.bytes() {
-                    return Err(failed("decoder returned an invalid RGBA frame"));
+        if self.software.is_none() {
+            self.software = Some(SoftwareDecoder::new(
+                self.software_backend,
+                self.counters.clone(),
+            )?);
+        }
+        let software = self
+            .software
+            .as_ref()
+            .expect("initialized software decoder");
+        if unit.random_access && self.software_waiting_for_keyframe {
+            software.reset()?;
+            self.software_waiting_for_keyframe = false;
+        }
+        if !software.queue(unit)? {
+            self.software_overloads += 1;
+            // The queued pictures still form a valid chain. Keep playing them
+            // while asking the Mac for a new reference after the dropped unit.
+            self.software_waiting_for_keyframe = true;
+            self.need_keyframe = true;
+            self.request_keyframe()?;
+        }
+        Ok(())
+    }
+
+    fn publish_frame(&mut self, frame: Frame) -> Result<()> {
+        let size = frame.size();
+        if size != self.encoded {
+            return Err(failed(format!(
+                "decoded picture {}x{} does not match the negotiated {}x{} canvas",
+                size.width, size.height, self.encoded.width, self.encoded.height
+            )));
+        }
+        self.backing = size;
+        self.decoded += 1;
+        self.last_frame = Instant::now();
+        self.watchdog.decoded();
+        self.counters
+            .encoding
+            .store(COUNTER_ENCODING, Ordering::Relaxed);
+        let decoder = if matches!(&frame, Frame::Gpu(_)) {
+            self.hardware
+                .as_ref()
+                .map_or(0, |decoder| decoder.counter())
+        } else {
+            self.software_backend.counter()
+        };
+        self.counters.decoder.store(decoder, Ordering::Relaxed);
+        self.pacer.submit(frame);
+        Ok(())
+    }
+
+    fn read_software_frame(&mut self) -> Result<()> {
+        let Some(software) = &self.software else {
+            return Ok(());
+        };
+        let Some(output) = software.take()? else {
+            return Ok(());
+        };
+        self.software_decoded += output.decoded;
+        self.software_decode_micros += output.decode_micros;
+        let picture = match output.frame {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.scope.event(
+                    "media.hevc.decode.failed",
+                    Level::Warn,
+                    json!({"error.type":"hevc_decode","media.decoder":self.software_backend.name(),"error.message":error.to_string()}),
+                )?;
+                self.recovery("HEVC decoder requested a new reference picture")?;
+                if self.decoded == 0 && self.started.elapsed() > Duration::from_secs(12) {
+                    return Err(failed(format!(
+                        "could not decode the Mac's HEVC stream: {error}"
+                    )));
                 }
-                Ok(Frame::Software(Framebuffer {
-                    size,
-                    rgba: frame.rgba,
-                }))
-            })
-            .collect()
+                return Ok(());
+            }
+        };
+        let source = Extent::new(picture.frame.source.0, picture.frame.source.1)?;
+        let frame = picture.frame.decoded;
+        let size = Extent::new(frame.width, frame.height)?;
+        if frame.rgba.len() != size.bytes() {
+            return Err(failed("decoder returned an invalid RGBA frame"));
+        }
+        self.publish_frame(Frame::Software(crate::session::SoftwareFrame {
+            image: Arc::new(Framebuffer {
+                size,
+                rgba: frame.rgba,
+            }),
+            source,
+            assembled_at: picture.assembled_at,
+        }))?;
+        self.decoded += output.decoded.saturating_sub(1);
+        Ok(())
     }
 
     pub fn poll(&mut self) -> Result<Option<Frame>> {
         let now = Instant::now();
-        let stats_interval = if self.decoded == 0 { 3 } else { 60 };
+        let stats_interval = if self.decoded == 0 { 3 } else { 5 };
         if self.last_stats.elapsed() >= Duration::from_secs(stats_interval) {
             self.scope.event("media.hevc.status",Level::Info,json!({
                 "media.packets.authenticated":self.authenticated,"media.packets.ignored":self.rejected,
                 "media.nal.packet_types":self.nal_types,"media.frames.decoded":self.decoded,
+                "media.software.decoder":self.software_backend.name(),
+                "media.software.frames":self.software_decoded,"media.software.decode_us":self.software_decode_micros,
+                "media.software.queue_overloads":self.software_overloads,
                 "media.pending.groups":self.assembler.pending(),"media.rtp.donl":self.assembler.donl(),"media.keyframe.required":self.need_keyframe,
                 "media.selected.ssrc":self.selected,"media.proposal.bank":if self.alternate_bank{123}else{100},
             }))?;
@@ -770,15 +959,24 @@ impl Client {
                 self.selected.map(|ssrc| (ssrc, self.highest)),
             ));
             let protected = self.feedback.protect(&report)?;
-            send_udp(
-                &self.control_socket,
-                self.control_peer,
-                &protected,
-                &self.counters,
-            )?;
-            let heartbeat = self
-                .heartbeat
-                .heartbeat((self.started.elapsed().as_millis() as u32).wrapping_mul(90))?;
+            let heartbeat = if let Some(audio_feedback) = &mut self.audio_feedback {
+                send_udp(
+                    &self.video_socket,
+                    self.video_peer,
+                    &protected,
+                    &self.counters,
+                )?;
+                audio_feedback.protect(&rtp::report(self.offers.audio_ssrc, None))?
+            } else {
+                send_udp(
+                    &self.control_socket,
+                    self.control_peer,
+                    &protected,
+                    &self.counters,
+                )?;
+                self.heartbeat
+                    .heartbeat((self.started.elapsed().as_millis() as u32).wrapping_mul(90))?
+            };
             send_udp(
                 &self.control_socket,
                 self.control_peer,
@@ -812,6 +1010,10 @@ impl Client {
             )?;
             self.recovery(&loss.reason)?;
         }
+        self.read_software_frame()?;
+        self.counters
+            .video_assembled
+            .fetch_add(units.len() as u64, Ordering::Relaxed);
         for unit in units {
             self.watchdog.expect_picture(now);
             if self.need_keyframe && !unit.random_access {
@@ -820,50 +1022,7 @@ impl Client {
             if unit.random_access {
                 self.need_keyframe = false;
             }
-            match self.decode_video(&unit) {
-                Ok(frames) => {
-                    for frame in frames {
-                        let size = frame.size();
-                        if size != self.encoded {
-                            return Err(failed(format!(
-                                "decoded picture {}x{} does not match the negotiated {}x{} canvas",
-                                size.width, size.height, self.encoded.width, self.encoded.height
-                            )));
-                        }
-                        self.backing = size;
-                        self.decoded += 1;
-                        self.last_frame = now;
-                        self.watchdog.decoded();
-                        self.counters
-                            .encoding
-                            .store(COUNTER_ENCODING, Ordering::Relaxed);
-                        self.counters.decoder.store(
-                            if matches!(&frame, Frame::Gpu(_)) {
-                                self.hardware
-                                    .as_ref()
-                                    .map_or(0, |decoder| decoder.counter())
-                            } else {
-                                0
-                            },
-                            Ordering::Relaxed,
-                        );
-                        self.pacer.submit(frame);
-                    }
-                }
-                Err(error) => {
-                    self.scope.event(
-                        "media.hevc.decode.failed",
-                        Level::Warn,
-                        json!({"error.type":"hevc_decode"}),
-                    )?;
-                    self.recovery("HEVC decoder requested a new reference picture")?;
-                    if self.decoded == 0 && self.started.elapsed() > Duration::from_secs(12) {
-                        return Err(failed(format!(
-                            "could not decode the Mac's HEVC stream: {error}"
-                        )));
-                    }
-                }
-            }
+            self.decode_video(unit)?;
         }
         if self.need_keyframe {
             self.request_keyframe()?;
