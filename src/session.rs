@@ -128,6 +128,7 @@ enum WriterCommand {
     ClipboardServer(crate::clipboard::Packet),
     ClipboardLocal(Zeroizing<String>),
     ClipboardEnabled(bool),
+    ClipboardFetch,
     Complete {
         size: crate::geometry::Extent,
         bytes: u64,
@@ -169,12 +170,10 @@ impl Session {
             "rfb.streaming": request.streaming,
         }))?;
         let audit = request.audit.clone();
-        let control = Arc::new(Control::new(request.clipboard && !encoding.is_hevc()));
+        let control = Arc::new(Control::new(request.clipboard));
         let (sender, receiver) = mpsc::sync_channel(256);
         sender
-            .try_send(WriterCommand::ClipboardEnabled(
-                request.clipboard && !encoding.is_hevc(),
-            ))
+            .try_send(WriterCommand::ClipboardEnabled(request.clipboard))
             .map_err(|_| Error::Protocol("Cannot initialize the clipboard writer".into()))?;
         let counters = Counters::new();
         let traffic = counters.clone();
@@ -301,11 +300,6 @@ impl Session {
     }
 
     pub fn share_clipboard(&self, enabled: bool) -> Result<()> {
-        if enabled && self.uses_hevc() {
-            return Err(Error::Clipboard(
-                "Use the encrypted SSH controls in Clipboard while using HEVC".into(),
-            ));
-        }
         self.audit.critical(
             "clipboard.sharing.changed",
             Level::Info,
@@ -325,7 +319,7 @@ impl Session {
     }
 
     pub fn clipboard_utf8(&self) -> bool {
-        self.control.clipboard_utf8.load(Ordering::Acquire)
+        self.uses_hevc() || self.control.clipboard_utf8.load(Ordering::Acquire)
     }
 
     pub fn send_clipboard(&self, text: Zeroizing<String>) -> Result<()> {
@@ -334,8 +328,21 @@ impl Session {
                 "Enable plain-text clipboard sharing first".into(),
             ));
         }
-        crate::clipboard::validate_vnc(&text, self.clipboard_utf8())?;
+        if self.uses_hevc() {
+            crate::clipboard::validate(&text, true)?;
+        } else {
+            crate::clipboard::validate_vnc(&text, self.clipboard_utf8())?;
+        }
         self.post(WriterCommand::ClipboardLocal(text))
+    }
+
+    pub fn request_clipboard(&self) -> Result<()> {
+        if !self.uses_hevc() || !self.control.clipboard_enabled.load(Ordering::Acquire) {
+            return Err(Error::Clipboard(
+                "Enable High Performance clipboard sharing first".into(),
+            ));
+        }
+        self.post(WriterCommand::ClipboardFetch)
     }
 
     pub fn take_clipboard(&self) -> Result<Option<Zeroizing<String>>> {
@@ -724,6 +731,7 @@ fn write_loop(
             continue;
         }
         match incoming.recv_timeout(delay) {
+            Ok(WriterCommand::ClipboardFetch) => (),
             Ok(WriterCommand::ClipboardEnabled(enabled)) => clipboard.enable(writer, enabled)?,
             Ok(WriterCommand::ClipboardLocal(text)) => {
                 for notice in clipboard.local(writer, text)? {

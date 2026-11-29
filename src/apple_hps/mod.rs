@@ -5,6 +5,7 @@ mod control;
 mod crypto;
 pub mod cursor;
 mod offers;
+mod pasteboard;
 mod rtp;
 #[cfg(test)]
 mod tests;
@@ -190,6 +191,22 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn share_clipboard(&mut self, enabled: bool) -> Result<()> {
+        self.channel.share_clipboard(enabled)
+    }
+
+    pub fn request_clipboard(&mut self) -> Result<()> {
+        self.channel.request_clipboard()
+    }
+
+    pub fn send_clipboard(&mut self, text: &str) -> Result<()> {
+        self.channel.send_clipboard(text)
+    }
+
+    pub fn take_clipboard(&mut self) -> Option<Zeroizing<String>> {
+        self.channel.take_clipboard()
+    }
+
     pub fn open(
         mut stream: Metered<TcpStream>,
         credentials: &Credentials,

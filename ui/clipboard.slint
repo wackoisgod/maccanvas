@@ -1,5 +1,45 @@
 import { SshSharingOverlay } from "files.slint";
+import { GlassPanel, GlassTheme, Button, CheckBox } from "glass.slint";
 
 export component ClipboardOverlay inherits SshSharingOverlay {
     clipboard-view: true;
+}
+
+export component HighPerformanceClipboardOverlay inherits Rectangle {
+    in-out property <bool> shared;
+    callback changed();
+    callback close();
+    callback copy-text();
+    callback paste-text();
+    background: #00000033;
+    TouchArea { clicked => { root.close(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => { if event.text == Key.Escape { root.close(); return accept; } return reject; }
+        GlassPanel {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(510px, parent.width - 40px);
+            height: 230px;
+            radius: 20px;
+            raised: true;
+            TouchArea { }
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                HorizontalLayout {
+                    Text { text: "Clipboard"; color: GlassTheme.ink; font-size: 20px; font-weight: 700; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Done"; clicked => { root.close(); } }
+                }
+                CheckBox { text: "Share text and links"; checked <=> root.shared; toggled => { root.changed(); } }
+                Text { text: "Copy in the Mac window to use the text in Windows. Press Ctrl+V in the Mac window to paste from Windows."; color: GlassTheme.muted; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: "Copy Mac text"; enabled: root.shared; clicked => { root.copy-text(); } }
+                    Button { text: "Paste Windows text"; enabled: root.shared; clicked => { root.paste-text(); } }
+                }
+            }
+        }
+    }
 }

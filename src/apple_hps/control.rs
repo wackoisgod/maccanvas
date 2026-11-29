@@ -23,7 +23,7 @@ use crate::{
     telemetry::Metered,
 };
 
-use super::{crypto::Records, cursor, offers};
+use super::{crypto::Records, cursor, offers, pasteboard};
 
 const ENCODINGS: [i32; 13] = [
     1010, 1011, 1002, 6, 16, 1104, 1100, -223, 1101, 1105, 1107, 1109, 1110,
@@ -170,6 +170,10 @@ pub(super) struct Channel {
     fallback: Decoder,
     cursor_cache: cursor::Cache,
     cursor: Option<cursor::Update>,
+    pasteboard: pasteboard::Incoming,
+    clipboard_enabled: bool,
+    clipboard_requested: Option<Instant>,
+    clipboard: Option<Zeroizing<String>>,
 }
 
 impl Channel {
@@ -254,6 +258,10 @@ impl Channel {
                 fallback: Decoder::new(size),
                 cursor_cache: cursor::Cache::default(),
                 cursor: None,
+                pasteboard: pasteboard::Incoming::default(),
+                clipboard_enabled: false,
+                clipboard_requested: None,
+                clipboard: None,
             },
             ServerInfo { size, name },
         ))
@@ -261,6 +269,56 @@ impl Channel {
 
     pub fn take_cursor(&mut self) -> Option<cursor::Update> {
         self.cursor.take()
+    }
+
+    pub fn share_clipboard(&mut self, enabled: bool) -> Result<()> {
+        if self.clipboard_enabled == enabled {
+            return Ok(());
+        }
+        self.send(&pasteboard::monitor(enabled))?;
+        self.clipboard_enabled = enabled;
+        self.clipboard_requested = None;
+        if !enabled {
+            self.clipboard = None;
+            self.pasteboard.discard();
+        }
+        Ok(())
+    }
+
+    pub fn request_clipboard(&mut self) -> Result<()> {
+        if self.clipboard_enabled
+            && !self.pasteboard.in_progress()
+            && self
+                .clipboard_requested
+                .is_none_or(|time| time.elapsed() >= Duration::from_secs(2))
+        {
+            self.send(&pasteboard::FETCH)?;
+            self.clipboard_requested = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    pub fn take_clipboard(&mut self) -> Option<Zeroizing<String>> {
+        self.clipboard.take()
+    }
+
+    pub fn send_clipboard(&mut self, text: &str) -> Result<()> {
+        if !self.clipboard_enabled {
+            return Err(Error::Clipboard(
+                "Text clipboard sharing is disabled".into(),
+            ));
+        }
+        let wire = pasteboard::send_text(text)?;
+        let records = wire.chunks(60_000);
+        if self.output.len() + records.len() > 256 {
+            return Err(Error::Clipboard(
+                "The Mac clipboard send queue is full".into(),
+            ));
+        }
+        for record in records {
+            self.output.push_back(self.cipher.encrypt(record)?);
+        }
+        self.flush()
     }
 
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
@@ -374,6 +432,15 @@ impl Channel {
     }
 
     fn message(&mut self, body: &[u8], notices: &mut Vec<Notice>) -> Result<()> {
+        if self.pasteboard.in_progress() || body.first() == Some(&pasteboard::SEND) {
+            if let Some(text) = self.pasteboard.push(body, self.clipboard_enabled) {
+                self.clipboard = Some(text);
+            }
+            if !self.pasteboard.in_progress() {
+                self.clipboard_requested = None;
+            }
+            return Ok(());
+        }
         let Some(&kind) = body.first() else {
             return Err(failed("empty authenticated control message"));
         };
@@ -455,7 +522,8 @@ impl Channel {
                     }
                 }
             }
-            1 | 2 | 3 | 0x14 | 0x1f => (),
+            0x14 if body.get(6..8) == Some(&[0, 2]) => self.request_clipboard()?,
+            1 | 2 | 3 | 0x14 => (),
             _ => notices.push(Notice::Unsupported(i32::from(kind))),
         }
         Ok(())

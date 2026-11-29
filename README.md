@@ -167,26 +167,26 @@ The optional converter uses standard LOAS/WAVE pipes, not a linked viewer codec.
 
 ## Clipboard and files
 
-Before SSH is connected, click **Copy Mac** to open the Clipboard authentication
-panel and enable optional VNC plain-text sharing. Ctrl+V sends Windows text
-when pasting into the Mac; incoming Mac text can replace your Windows clipboard.
-Standard VNC supports Latin-1; Unicode requires a negotiated UTF-8 extension.
-HEVC sessions use the encrypted SSH clipboard instead of VNC clipboard sharing.
+In a High Performance session, open **Clipboard** and enable **Share text and
+links** to use Apple's encrypted Screen Sharing connection. Copy in the Mac window
+as usual. Press Ctrl+V in the Mac window to send Windows text and paste it. The
+panel also lets you copy from the Mac or paste from Windows explicitly.
 
-For encrypted Unicode copy/paste, use **Copy Mac** and **Send Windows** (each with
-a clipboard icon) in the main toolbar alongside Quality, Audio, and Files.
+For a standard VNC session, click **Copy Mac** to open the Clipboard panel and
+enable optional VNC text sharing. Standard VNC supports Latin-1. Unicode
+requires a negotiated UTF-8 extension. **Copy Mac** and **Send Windows** in a
+standard VNC session also provide encrypted Unicode text access over SSH.
 The first action opens
 **Clipboard** for SSH authentication; after connecting, the panel closes and
 the requested action runs. Later actions reuse the connection without a dialog.
 **Send Windows** updates the Mac clipboard; use Ctrl+V in the Mac app to paste.
 With **Ctrl shortcuts act as Command** enabled, Ctrl+F, Ctrl+C, and Ctrl+V
 send the corresponding Mac Command shortcuts while the remote desktop is focused.
-Use **Files** for file transfers. Both panels share one SSH
-connection, including the same login and host-key verification. Closing a panel
-keeps the established SSH connection open.
+Use **Files** for SFTP file transfers. The standard VNC clipboard panel and Files
+share a single SSH connection. Closing either panel keeps that connection open.
 
-Enable **Remote Login** in the Mac's Sharing settings. Verify the SSH fingerprint
-before trusting a new Mac. Saved Mac logins require fresh Windows Hello approval.
+For SSH, enable **Remote Login** in the Mac's Sharing settings and verify the SSH
+fingerprint before trusting a new Mac. Saved Mac logins require fresh Windows Hello approval.
 
 Send or receive single files without overwriting existing files. Uploads are
 SHA-256 checked by reading them back before the final file is created.

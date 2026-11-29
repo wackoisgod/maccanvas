@@ -130,6 +130,8 @@ pub struct Settings {
     pub audio: crate::audio::Settings,
     #[serde(default)]
     pub clipboard_enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hevc_clipboard_enabled: bool,
     #[serde(default)]
     pub ssh_host_keys: Vec<SshHostKey>,
 }
@@ -151,12 +153,21 @@ impl Default for Settings {
             streaming: StreamSettings::default(),
             audio: crate::audio::Settings::default(),
             clipboard_enabled: false,
+            hevc_clipboard_enabled: false,
             ssh_host_keys: Vec::new(),
         }
     }
 }
 
 impl Settings {
+    pub fn clipboard_for(&self, hevc: bool) -> bool {
+        if hevc {
+            self.hevc_clipboard_enabled
+        } else {
+            self.clipboard_enabled
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.streaming.validate()?;
         self.audio.validate()?;
@@ -220,6 +231,23 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hevc_clipboard_is_opt_in_independently_of_vnc() {
+        let settings = Settings {
+            clipboard_enabled: true,
+            ..Settings::default()
+        };
+        let stored = serde_json::to_string(&settings).unwrap();
+        assert!(!stored.contains("hevc_clipboard_enabled"));
+        let mut restored: Settings = serde_json::from_str(&stored).unwrap();
+        assert!(restored.clipboard_for(false));
+        assert!(!restored.clipboard_for(true));
+        restored.hevc_clipboard_enabled = true;
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
+        assert!(restored.clipboard_for(true));
+    }
 
     #[test]
     fn ssh_keys_are_validated_even_when_no_machines_are_saved() {

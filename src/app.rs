@@ -68,6 +68,7 @@ struct State {
     network_logged: Instant,
     clipboard: native::Watcher,
     pending_clipboard: Option<(u32, zeroize::Zeroizing<String>)>,
+    clipboard_copy_until: Option<(Instant, u32)>,
     generation: u64,
     frames: Frames,
     frame: Option<Arc<Framebuffer>>,
@@ -507,6 +508,7 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
         state.audio_restart = false;
         state.clipboard = native::Watcher::default();
         state.pending_clipboard = None;
+        state.clipboard_copy_until = None;
         state
             .frames
             .lock()
@@ -527,7 +529,7 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     };
     app.set_connected(false);
     app.set_hevc_active(false);
-    app.set_clipboard_shared(state.borrow().settings.clipboard_enabled);
+    app.set_clipboard_shared(state.borrow().settings.clipboard_for(false));
     app.set_connecting(false);
     app.set_clipboard_open(false);
     app.set_audio_open(false);
@@ -583,6 +585,7 @@ fn start_connection(
     state.last_displayed_frame = 0;
     state.clipboard = native::Watcher::default();
     state.pending_clipboard = None;
+    state.clipboard_copy_until = None;
     state.network_logged = Instant::now();
     state.files.reset_network();
     let request = Request {
@@ -590,7 +593,9 @@ fn start_connection(
             "profile.id":profile.id, "server.address":profile.host, "server.port":profile.port,
             "vnc.session.generation":state.generation,
         })),
-        clipboard: state.settings.clipboard_enabled,
+        clipboard: state
+            .settings
+            .clipboard_for(state.settings.streaming.encoding.is_hevc()),
         profile: profile.clone(),
         credentials,
         streaming: state.settings.streaming,
@@ -793,14 +798,15 @@ fn tick_reconnect(
     Ok(())
 }
 
-fn paste_windows(app: &App, state: &mut State) -> Result<()> {
-    if state.session.as_ref().is_some_and(Session::uses_hevc) {
-        return Err(Error::Clipboard(
-            "Use the encrypted SSH controls in Clipboard while using HEVC".into(),
-        ));
-    }
+fn paste_windows(app: &App, state: &mut State, explicit: bool) -> Result<()> {
     let owner = window_handle(app)?;
-    if let Some((sequence, text)) = state.clipboard.paste(owner)? {
+    let hevc = state.session.as_ref().is_some_and(Session::uses_hevc);
+    let text = if hevc && !explicit {
+        state.clipboard.changed_text(owner)?
+    } else {
+        state.clipboard.paste(owner)?
+    };
+    if let Some((sequence, text)) = text {
         let session = state
             .session
             .as_ref()
@@ -815,29 +821,34 @@ fn tick_clipboard(app: &App, state: &mut State) -> Result<()> {
     let Some(session) = &state.session else {
         return Ok(());
     };
-    if session.uses_hevc() {
-        app.set_clipboard_mode("HEVC uses the encrypted SSH clipboard.".into());
-        return Ok(());
+    let hevc = session.uses_hevc();
+    if !hevc {
+        app.set_clipboard_mode(
+            if session.clipboard_utf8() {
+                "UTF-8 negotiated: Unicode plain text is available."
+            } else {
+                "Standard VNC: Latin-1 text only. Use SSH for other Unicode characters."
+            }
+            .into(),
+        );
     }
-    app.set_clipboard_mode(
-        if session.clipboard_utf8() {
-            "UTF-8 negotiated: Unicode plain text is available."
-        } else {
-            "Standard VNC: Latin-1 text only. Use SSH for other Unicode characters."
-        }
-        .into(),
-    );
-    if !state.settings.clipboard_enabled {
+    if !state.settings.clipboard_for(hevc) {
         return Ok(());
     }
     if let Some(text) = session.take_clipboard()? {
         state.pending_clipboard = Some((native::sequence(), text));
     }
     let owner = window_handle(app)?;
-    if !native::foreground(owner) || !app.get_canvas_focused() || app.get_modal_open() {
+    let active = native::foreground(owner) && app.get_canvas_focused();
+    let explicit_copy = hevc
+        && state.clipboard_copy_until.is_some_and(|(until, sequence)| {
+            Instant::now() < until && sequence == native::sequence()
+        });
+    if app.get_modal_open() || (!active && !explicit_copy) {
         return Ok(());
     }
     if let Some((sequence, text)) = state.pending_clipboard.take() {
+        state.clipboard_copy_until = None;
         if sequence != native::sequence() {
             session.scope().event(
                 "clipboard.superseded",
@@ -1222,7 +1233,7 @@ pub fn run(
     app.set_ctrl_as_command(settings.ctrl_as_command);
     app.set_sidebar_open(settings.sidebar_open || settings.profiles.is_empty());
     app.set_show_fps(settings.show_fps);
-    app.set_clipboard_shared(settings.clipboard_enabled);
+    app.set_clipboard_shared(settings.clipboard_for(settings.streaming.encoding.is_hevc()));
     app.set_audio_muted(settings.audio.muted);
     app.set_audio_volume(f32::from(settings.audio.volume));
     match maccanvas::audio::codec_available() {
@@ -1285,6 +1296,7 @@ pub fn run(
         network_logged: Instant::now(),
         clipboard: native::Watcher::default(),
         pending_clipboard: None,
+        clipboard_copy_until: None,
         generation: 0,
         frames: Arc::new(Mutex::new(None)),
         frame: None,
@@ -1564,8 +1576,13 @@ pub fn run(
                 if let Some(session) = &state.session {
                     session.share_clipboard(enabled)?;
                 }
-                state.settings.clipboard_enabled = enabled;
+                if state.session.as_ref().is_some_and(Session::uses_hevc) {
+                    state.settings.hevc_clipboard_enabled = enabled;
+                } else {
+                    state.settings.clipboard_enabled = enabled;
+                }
                 state.pending_clipboard = None;
+                state.clipboard_copy_until = None;
                 state.clipboard = native::Watcher::default();
                 state.persist()
             })();
@@ -1575,12 +1592,33 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
+    let copy_state = state.clone();
+    app.on_copy_host_text(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let mut state = copy_state.borrow_mut();
+        let result = state
+            .session
+            .as_ref()
+            .ok_or_else(|| Error::Clipboard("Connect to your Mac first".into()))
+            .and_then(Session::request_clipboard);
+        if let Err(error) = result {
+            notify(&app, error);
+            return;
+        }
+        state.clipboard_copy_until =
+            Some((Instant::now() + Duration::from_secs(2), native::sequence()));
+        app.set_clipboard_open(false);
+        app.invoke_focus_canvas();
+    });
+    let weak = app.as_weak();
     let paste_state = state.clone();
     app.on_paste_windows_text(move || {
         if let Some(app) = weak.upgrade() {
             let result = (|| -> Result<()> {
                 let mut state = paste_state.borrow_mut();
-                paste_windows(&app, &mut state)?;
+                paste_windows(&app, &mut state, true)?;
                 state.release()?;
                 for command in [
                     Command::Key {
@@ -1892,9 +1930,17 @@ pub fn run(
                 && app.get_clipboard_shared()
                 && (event.modifiers.meta || (event.modifiers.control && app.get_ctrl_as_command()))
                 && !event.modifiers.alt
-                && matches!(event.text.as_str(), "v" | "V")
             {
-                paste_windows(&app, &mut state)?;
+                match event.text.as_str() {
+                    "v" | "V" => paste_windows(&app, &mut state, false)?,
+                    "c" | "C" | "x" | "X"
+                        if state.session.as_ref().is_some_and(Session::uses_hevc) =>
+                    {
+                        state.clipboard_copy_until =
+                            Some((Instant::now() + Duration::from_secs(2), native::sequence()));
+                    }
+                    _ => (),
+                }
             }
             let modifiers = [
                 event.modifiers.shift,
@@ -2090,7 +2136,7 @@ pub fn run(
                         app.set_connected(true);
                         let hevc = timer_state.borrow().session.as_ref().is_some_and(Session::uses_hevc);
                         app.set_hevc_active(hevc);
-                        app.set_clipboard_shared(!hevc && timer_state.borrow().settings.clipboard_enabled);
+                        app.set_clipboard_shared(timer_state.borrow().settings.clipboard_for(hevc));
                         app.set_status(
                             format!("Connected to {} ({server_name})", profile.name).into(),
                         );
