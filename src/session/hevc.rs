@@ -103,6 +103,11 @@ pub(super) fn run(
     let mut profile = Some(request.profile);
     let mut credentials = Some(credentials);
     while !control.cancelled.load(Ordering::Acquire) {
+        if let Some(warning) = client.take_virtual_warning() {
+            events
+                .send((request.generation, Event::Warning(warning)))
+                .map_err(|_| Error::Protocol("Connection window closed".into()))?;
+        }
         while let Some(status) = client.audio_status()? {
             events
                 .send((request.generation, Event::Audio(status)))
@@ -111,17 +116,20 @@ pub(super) fn run(
         for _ in 0..128 {
             match incoming.try_recv() {
                 Ok(WriterCommand::Input(command)) => client.input(command)?,
-                Ok(WriterCommand::ClipboardEnabled(false)) | Ok(WriterCommand::Complete { .. }) => {
+                Ok(WriterCommand::ClipboardEnabled(enabled)) => client.share_clipboard(enabled)?,
+                Ok(WriterCommand::ClipboardFetch) => client.request_clipboard()?,
+                Ok(WriterCommand::ClipboardLocal(text)) => {
+                    match client.send_clipboard(&text) {
+                        Ok(()) => request.audit.event("clipboard.sent", Level::Info, json!({
+                            "clipboard.direction":"windows_to_mac", "clipboard.text_bytes":text.len(),
+                            "clipboard.encoding":"utf8", "network.encrypted":true
+                        }))?,
+                        Err(Error::Clipboard(message)) => events.send((request.generation, Event::Warning(message)))
+                            .map_err(|_| Error::Protocol("Connection window closed".into()))?,
+                        Err(error) => return Err(error),
+                    }
                 }
-                Ok(
-                    WriterCommand::ClipboardEnabled(true)
-                    | WriterCommand::ClipboardLocal(_)
-                    | WriterCommand::ClipboardServer(_),
-                ) => {
-                    return Err(Error::Clipboard(
-                        "HEVC uses the encrypted SSH controls in Clipboard".into(),
-                    ));
-                }
+                Ok(WriterCommand::ClipboardServer(_) | WriterCommand::Complete { .. }) => (),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
@@ -134,6 +142,23 @@ pub(super) fn run(
                 Err(error) => return Err(error),
             },
         };
+        if let Some(text) = client.take_clipboard() {
+            let mut pending = control
+                .clipboard_text
+                .lock()
+                .map_err(|_| Error::Clipboard("Clipboard queue is unavailable".into()))?;
+            if control.clipboard_enabled.load(Ordering::Acquire) {
+                request.audit.event(
+                    "clipboard.received",
+                    Level::Info,
+                    json!({
+                        "clipboard.direction":"mac_to_windows", "clipboard.text_bytes":text.len(),
+                        "clipboard.encoding":"utf8", "network.encrypted":true
+                    }),
+                )?;
+                *pending = Some(text);
+            }
+        }
         if let Some((update, point_scale)) = client.cursor_status() {
             events
                 .send((
@@ -200,7 +225,7 @@ pub(super) fn run(
                     *frames
                         .lock()
                         .map_err(|_| Error::Display("Frame queue is unavailable".into()))? =
-                        Some(Arc::new(frame));
+                        Some(frame);
                 }
                 apple_hps::Frame::Gpu(frame) => {
                     frames

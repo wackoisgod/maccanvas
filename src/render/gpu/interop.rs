@@ -26,6 +26,8 @@ type GetInteger = unsafe extern "system" fn(u32, *mut i32);
 type Bind = unsafe extern "system" fn(u32, u32);
 type Parameter = unsafe extern "system" fn(u32, u32, i32);
 type GetError = unsafe extern "system" fn() -> u32;
+type GetTextureLevel = unsafe extern "system" fn(u32, i32, u32, *mut i32);
+type GetString = unsafe extern "system" fn(u32) -> *const std::ffi::c_char;
 
 #[link(name = "opengl32")]
 unsafe extern "system" {
@@ -51,6 +53,7 @@ struct Entry {
     image: slint::Image,
     object: *mut c_void,
     name: u32,
+    validated: bool,
 }
 
 pub struct Interop {
@@ -67,6 +70,7 @@ pub struct Interop {
     bind: Bind,
     parameter: Parameter,
     error: GetError,
+    texture_level: GetTextureLevel,
     handle: *mut c_void,
     device: Option<ID3D11Device>,
     entries: Vec<Entry>,
@@ -85,6 +89,19 @@ impl Interop {
                 "The renderer does not expose a native WGL context".into(),
             ));
         }
+        // A WGL-backed OpenGL ES context can return non-null interop entry points
+        // and report successful registration while exposing an empty texture.
+        let get_string: GetString = load(get, c"glGetString")?;
+        let version = unsafe { get_string(0x1f02) };
+        if version.is_null()
+            || unsafe { CStr::from_ptr(version) }
+                .to_bytes()
+                .starts_with(b"OpenGL ES")
+        {
+            return Err(Error::Display(
+                "D3D11 video texture sharing requires desktop OpenGL".into(),
+            ));
+        }
         Ok(Self {
             context,
             open: load(get, c"wglDXOpenDeviceNV")?,
@@ -99,6 +116,7 @@ impl Interop {
             bind: load(get, c"glBindTexture")?,
             parameter: load(get, c"glTexParameteri")?,
             error: load(get, c"glGetError")?,
+            texture_level: load(get, c"glGetTexLevelParameteriv")?,
             handle: std::ptr::null_mut(),
             device: None,
             entries: Vec::new(),
@@ -170,6 +188,7 @@ impl Interop {
                 image,
                 object,
                 name: name.get(),
+                validated: false,
             });
             self.entries.len() - 1
         };
@@ -181,24 +200,38 @@ impl Interop {
         }
         self.locked = Some(index);
         self.held = Some(frame.clone());
-        unsafe {
-            let mut previous = 0;
-            (self.get_integer)(0x8069, &mut previous);
-            (self.bind)(0x0de1, entry.name);
-            (self.parameter)(0x0de1, 0x2801, 0x2601);
-            (self.parameter)(0x0de1, 0x2800, 0x2601);
-            (self.parameter)(0x0de1, 0x2802, 0x812f);
-            (self.parameter)(0x0de1, 0x2803, 0x812f);
-            (self.bind)(0x0de1, previous as u32);
+        if !entry.validated {
+            let shared_size = unsafe {
+                let mut previous = 0;
+                let mut width = 0;
+                let mut height = 0;
+                (self.get_integer)(0x8069, &mut previous);
+                (self.bind)(0x0de1, entry.name);
+                (self.parameter)(0x0de1, 0x2801, 0x2601);
+                (self.parameter)(0x0de1, 0x2800, 0x2601);
+                (self.parameter)(0x0de1, 0x2802, 0x812f);
+                (self.parameter)(0x0de1, 0x2803, 0x812f);
+                (self.texture_level)(0x0de1, 0, 0x1000, &mut width);
+                (self.texture_level)(0x0de1, 0, 0x1001, &mut height);
+                (self.bind)(0x0de1, previous as u32);
+                (width as u32, height as u32)
+            };
+            let error = unsafe { (self.error)() };
+            if error != 0 {
+                self.finish();
+                return Err(Error::Display(format!(
+                    "Shared video texture initialization failed (OpenGL 0x{error:04x})"
+                )));
+            }
+            if shared_size != (frame.size.width, frame.size.height) {
+                self.finish();
+                return Err(Error::Display(
+                    "The shared OpenGL texture does not contain the decoded video surface".into(),
+                ));
+            }
+            self.entries[index].validated = true;
         }
-        let error = unsafe { (self.error)() };
-        if error != 0 {
-            self.finish();
-            return Err(Error::Display(format!(
-                "Shared video texture initialization failed (OpenGL 0x{error:04x})"
-            )));
-        }
-        Ok(entry.image.clone())
+        Ok(self.entries[index].image.clone())
     }
 
     pub fn finish(&mut self) {

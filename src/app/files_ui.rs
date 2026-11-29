@@ -248,7 +248,12 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
         let Some(app) = weak.upgrade() else {
             return;
         };
-        if let Err(error) = prepare_ssh(&app, &mut clipboard.borrow_mut()) {
+        let mut state = clipboard.borrow_mut();
+        if app.get_hevc_active() {
+            if let Err(error) = state.release() {
+                super::notify(&app, error);
+            }
+        } else if let Err(error) = prepare_ssh(&app, &mut state) {
             fail(&app, error);
         }
         app.set_files_open(false);
@@ -259,7 +264,8 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
     app.on_close_clipboard(move || {
         if let Some(app) = weak.upgrade() {
             clipboard_closing.borrow_mut().files.pending_clipboard = None;
-            if app.get_files_connecting() || app.get_files_key_pending() {
+            if !app.get_hevc_active() && (app.get_files_connecting() || app.get_files_key_pending())
+            {
                 clipboard_closing.borrow_mut().files.stop(&app);
             }
             app.set_clipboard_open(false);

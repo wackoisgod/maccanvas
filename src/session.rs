@@ -15,6 +15,7 @@ use crate::{
     credentials::{self, AuditedConsent, AuditedVault, CredentialSource, CredentialStore},
     error::{Error, Result},
     framebuffer::Framebuffer,
+    geometry::Extent,
     input::Command,
     profiles::Profile,
     protocol::{self, Decoder, Message},
@@ -32,7 +33,14 @@ const STARTUP_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(4),
 ];
 
-pub type Frames = Arc<Mutex<Option<Arc<Framebuffer>>>>;
+#[derive(Clone)]
+pub struct SoftwareFrame {
+    pub image: Arc<Framebuffer>,
+    pub source: Extent,
+    pub assembled_at: Option<Instant>,
+}
+
+pub type Frames = Arc<Mutex<Option<SoftwareFrame>>>;
 
 pub enum Event {
     Retrying {
@@ -128,6 +136,7 @@ enum WriterCommand {
     ClipboardServer(crate::clipboard::Packet),
     ClipboardLocal(Zeroizing<String>),
     ClipboardEnabled(bool),
+    ClipboardFetch,
     Complete {
         size: crate::geometry::Extent,
         bytes: u64,
@@ -169,12 +178,10 @@ impl Session {
             "rfb.streaming": request.streaming,
         }))?;
         let audit = request.audit.clone();
-        let control = Arc::new(Control::new(request.clipboard && !encoding.is_hevc()));
+        let control = Arc::new(Control::new(request.clipboard));
         let (sender, receiver) = mpsc::sync_channel(256);
         sender
-            .try_send(WriterCommand::ClipboardEnabled(
-                request.clipboard && !encoding.is_hevc(),
-            ))
+            .try_send(WriterCommand::ClipboardEnabled(request.clipboard))
             .map_err(|_| Error::Protocol("Cannot initialize the clipboard writer".into()))?;
         let counters = Counters::new();
         let traffic = counters.clone();
@@ -258,7 +265,8 @@ impl Session {
             && self.requires_reconnect(settings)
         {
             return Err(Error::Configuration(
-                "Changing transports, HEVC presets or the HEVC bitrate ceiling requires restarting the stream".into(),
+                "Changing the transport or HEVC connection settings requires restarting the stream"
+                    .into(),
             ));
         }
         self.post(WriterCommand::Input(command))
@@ -301,11 +309,6 @@ impl Session {
     }
 
     pub fn share_clipboard(&self, enabled: bool) -> Result<()> {
-        if enabled && self.uses_hevc() {
-            return Err(Error::Clipboard(
-                "Use the encrypted SSH controls in Clipboard while using HEVC".into(),
-            ));
-        }
         self.audit.critical(
             "clipboard.sharing.changed",
             Level::Info,
@@ -325,7 +328,7 @@ impl Session {
     }
 
     pub fn clipboard_utf8(&self) -> bool {
-        self.control.clipboard_utf8.load(Ordering::Acquire)
+        self.uses_hevc() || self.control.clipboard_utf8.load(Ordering::Acquire)
     }
 
     pub fn send_clipboard(&self, text: Zeroizing<String>) -> Result<()> {
@@ -334,8 +337,21 @@ impl Session {
                 "Enable plain-text clipboard sharing first".into(),
             ));
         }
-        crate::clipboard::validate_vnc(&text, self.clipboard_utf8())?;
+        if self.uses_hevc() {
+            crate::clipboard::validate(&text, true)?;
+        } else {
+            crate::clipboard::validate_vnc(&text, self.clipboard_utf8())?;
+        }
         self.post(WriterCommand::ClipboardLocal(text))
+    }
+
+    pub fn request_clipboard(&self) -> Result<()> {
+        if !self.uses_hevc() || !self.control.clipboard_enabled.load(Ordering::Acquire) {
+            return Err(Error::Clipboard(
+                "Enable High Performance clipboard sharing first".into(),
+            ));
+        }
+        self.post(WriterCommand::ClipboardFetch)
     }
 
     pub fn take_clipboard(&self) -> Result<Option<Zeroizing<String>>> {
@@ -649,7 +665,11 @@ fn run(
                         Ok(latest) => latest,
                         Err(_) => break Err(Error::Display("Frame queue is unavailable".into())),
                     };
-                    *latest = Some(Arc::new(decoder.frame.clone()));
+                    *latest = Some(SoftwareFrame {
+                        image: Arc::new(decoder.frame.clone()),
+                        source: decoder.frame.size,
+                        assembled_at: None,
+                    });
                 }
                 if refresh
                     .send(WriterCommand::Complete {
@@ -724,6 +744,7 @@ fn write_loop(
             continue;
         }
         match incoming.recv_timeout(delay) {
+            Ok(WriterCommand::ClipboardFetch) => (),
             Ok(WriterCommand::ClipboardEnabled(enabled)) => clipboard.enable(writer, enabled)?,
             Ok(WriterCommand::ClipboardLocal(text)) => {
                 for notice in clipboard.local(writer, text)? {

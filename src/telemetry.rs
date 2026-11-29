@@ -16,6 +16,10 @@ pub struct Counters {
     pub sent: AtomicU64,
     pub encoding: AtomicI32,
     pub decoder: AtomicI32,
+    pub video_assembled: AtomicU64,
+    pub video_decoded: AtomicU64,
+    pub video_planar_fits: AtomicU64,
+    pub video_viewport: AtomicU64,
 }
 
 impl Counters {
@@ -112,6 +116,12 @@ pub struct Monitor {
     previous: (u64, u64),
     last: Instant,
     displayed: u64,
+    video_window: Instant,
+    video_displayed: u64,
+    video_previous: [u64; 3],
+    last_present: Option<Instant>,
+    frame_intervals: Vec<f64>,
+    presentation_delays: Vec<f64>,
     pub history: VecDeque<Sample>,
 }
 
@@ -121,11 +131,66 @@ impl Monitor {
             previous: (0, 0),
             last: now,
             displayed: 0,
+            video_window: now,
+            video_displayed: 0,
+            video_previous: [0; 3],
+            last_present: None,
+            frame_intervals: Vec::new(),
+            presentation_delays: Vec::new(),
             history: VecDeque::from(vec![Sample::default(); HISTORY]),
         }
     }
     pub fn displayed(&mut self) {
+        self.presented(Instant::now(), None);
+    }
+    pub fn presented(&mut self, now: Instant, assembled: Option<Instant>) {
         self.displayed += 1;
+        self.video_displayed += 1;
+        if let Some(previous) = self.last_present.replace(now) {
+            if self.frame_intervals.len() < 1024 {
+                self.frame_intervals
+                    .push(now.saturating_duration_since(previous).as_secs_f64() * 1000.0);
+            }
+        }
+        if let Some(assembled) = assembled {
+            if self.presentation_delays.len() < 1024 {
+                self.presentation_delays
+                    .push(now.saturating_duration_since(assembled).as_secs_f64() * 1000.0);
+            }
+        }
+    }
+
+    pub fn video_summary(&mut self, counters: &Counters, now: Instant) -> VideoSummary {
+        let elapsed = now
+            .saturating_duration_since(self.video_window)
+            .as_secs_f64();
+        let counts = [
+            counters.video_assembled.load(Ordering::Relaxed),
+            counters.video_decoded.load(Ordering::Relaxed),
+            counters.video_planar_fits.load(Ordering::Relaxed),
+        ];
+        let rate = |count| {
+            if elapsed > 0.0 {
+                count as f64 / elapsed
+            } else {
+                0.0
+            }
+        };
+        let result = VideoSummary {
+            window_seconds: elapsed,
+            assembled_fps: rate(counts[0].saturating_sub(self.video_previous[0])),
+            decoded_fps: rate(counts[1].saturating_sub(self.video_previous[1])),
+            presented_fps: rate(self.video_displayed),
+            scaled_before_rgba: counts[2].saturating_sub(self.video_previous[2]),
+            frame_interval_p95_ms: p95(&mut self.frame_intervals),
+            assembly_to_present_p95_ms: p95(&mut self.presentation_delays),
+        };
+        self.video_previous = counts;
+        self.video_window = now;
+        self.video_displayed = 0;
+        self.frame_intervals.clear();
+        self.presentation_delays.clear();
+        result
     }
     pub fn sample(&mut self, counters: &Counters, now: Instant) -> Option<Sample> {
         let elapsed = now.saturating_duration_since(self.last);
@@ -165,6 +230,22 @@ impl Monitor {
             })
             .collect()
     }
+}
+
+#[derive(serde::Serialize)]
+pub struct VideoSummary {
+    pub window_seconds: f64,
+    pub assembled_fps: f64,
+    pub decoded_fps: f64,
+    pub presented_fps: f64,
+    pub scaled_before_rgba: u64,
+    pub frame_interval_p95_ms: Option<f64>,
+    pub assembly_to_present_p95_ms: Option<f64>,
+}
+
+fn p95(samples: &mut [f64]) -> Option<f64> {
+    let index = (samples.len() * 95).div_ceil(100).checked_sub(1)?;
+    Some(*samples.select_nth_unstable_by(index, f64::total_cmp).1)
 }
 
 pub fn rate(bits: f64) -> String {
@@ -224,6 +305,37 @@ mod tests {
         assert_eq!(idle.download_bps, 0.0);
         assert_eq!(idle.fps, 0.0);
         assert_eq!(monitor.history.len(), HISTORY);
+    }
+
+    #[test]
+    fn video_summary_uses_completed_frames_and_real_presentation_times() {
+        let start = Instant::now();
+        let mut monitor = Monitor::new(start);
+        let counters = Counters::new();
+        counters.video_assembled.store(300, Ordering::Relaxed);
+        counters.video_decoded.store(250, Ordering::Relaxed);
+        counters.video_planar_fits.store(200, Ordering::Relaxed);
+        for (present, delay) in [(25, 20), (42, 12), (83, 30)] {
+            monitor.presented(
+                start + Duration::from_millis(present),
+                Some(start + Duration::from_millis(present - delay)),
+            );
+        }
+        let sample = monitor.video_summary(&counters, start + Duration::from_secs(5));
+        assert_eq!(
+            (
+                sample.assembled_fps,
+                sample.decoded_fps,
+                sample.presented_fps
+            ),
+            (60.0, 50.0, 0.6)
+        );
+        assert_eq!(sample.scaled_before_rgba, 200);
+        assert_eq!(sample.frame_interval_p95_ms, Some(41.0));
+        assert_eq!(sample.assembly_to_present_p95_ms, Some(30.0));
+        let idle = monitor.video_summary(&counters, start + Duration::from_secs(10));
+        assert_eq!(idle.assembled_fps, 0.0);
+        assert_eq!(idle.frame_interval_p95_ms, None);
     }
     #[test]
     fn formats_decimal_bits_not_bytes() {

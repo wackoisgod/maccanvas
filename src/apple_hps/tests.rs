@@ -12,6 +12,7 @@ use plist::{Dictionary, Value};
 use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, pkcs8::EncodePublicKey};
 use serde_json::json;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{
     audit::Audit,
@@ -290,9 +291,30 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
         let mut pointer = false;
         let mut key = false;
         let mut wheel = Vec::new();
-        while !(pointer && key && wheel.len() == 10) {
+        let mut clipboard_sent = false;
+        while !(pointer && key && wheel.len() == 10 && clipboard_sent) {
             let message = read_record(&mut socket, &mut cipher);
             match message.first() {
+                Some(0x15) if message.get(3) == Some(&1) => {
+                    assert_eq!(message, super::pasteboard::monitor(true));
+                    let change = cipher.encrypt(&[0x14, 0, 0, 4, 0, 1, 0, 2]).unwrap();
+                    socket.write_all(&change).unwrap();
+                }
+                Some(0x0b) => {
+                    assert_eq!(message, super::pasteboard::FETCH);
+                    let pasteboard =
+                        super::pasteboard::send_text("https://example.test/mac?label=東京")
+                            .unwrap();
+                    for part in [&pasteboard[..19], &pasteboard[19..]] {
+                        socket.write_all(&cipher.encrypt(part).unwrap()).unwrap();
+                    }
+                }
+                Some(0x1f) => {
+                    let mut pasteboard = super::pasteboard::Incoming::default();
+                    let text = pasteboard.push(&message, true).unwrap();
+                    assert_eq!(&*text, "https://example.test/windows?label=Café");
+                    clipboard_sent = true;
+                }
                 Some(0x10) => {
                     assert_eq!(message.len(), 18);
                     let mut block: [u8; 16] = message[2..].try_into().unwrap();
@@ -427,8 +449,9 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     };
-    assert_eq!((frame.size.width, frame.size.height), (64, 48));
-    assert_eq!(&frame.rgba[..4], &[0, 42, 0, 255]);
+    assert_eq!((frame.source.width, frame.source.height), (64, 48));
+    assert_eq!(&frame.image.rgba[..4], &[0, 42, 0, 255]);
+    assert!(frame.assembled_at.is_some());
     assert_eq!(
         session
             .counters
@@ -436,7 +459,23 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
             .load(std::sync::atomic::Ordering::Relaxed),
         super::COUNTER_ENCODING
     );
-    assert!(session.share_clipboard(true).is_err());
+    assert!(session.clipboard_utf8());
+    let clipboard = loop {
+        if let Some(text) = session.take_clipboard().unwrap() {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "The encrypted Mac clipboard was not delivered"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(&*clipboard, "https://example.test/mac?label=東京");
+    session
+        .send_clipboard(Zeroizing::new(
+            "https://example.test/windows?label=Café".into(),
+        ))
+        .unwrap();
     let live_settings = StreamSettings {
         encoding: Encoding::Hevc30,
         hevc_bitrate_bps: 125_500_000,
@@ -533,6 +572,9 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize) {
     assert_eq!(retry_records, startup_failures);
     assert!(log.contains("media.hevc.first_frame"));
     assert!(log.contains("media.audio.first_frame"));
+    assert!(log.contains("clipboard.received"));
+    assert!(log.contains("clipboard.sent"));
+    assert!(!log.contains("example.test"));
     assert!(log.contains("media.audio.codec.process.closed"));
     assert!(!log.contains("FixtureOnly"));
     crate::audit::verify(&[audit.audit().path()]).unwrap();

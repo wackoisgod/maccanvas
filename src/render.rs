@@ -4,6 +4,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Instant,
 };
 
 use fast_image_resize::{
@@ -25,9 +26,11 @@ use crate::{
 pub struct Job {
     pub frame: Arc<Framebuffer>,
     pub viewport: Viewport,
+    pub filter: FilterType,
     pub generation: u64,
     pub ticket: u64,
     pub frame_number: u64,
+    pub assembled_at: Option<Instant>,
 }
 
 pub struct Rendered {
@@ -35,11 +38,13 @@ pub struct Rendered {
     pub generation: u64,
     pub ticket: u64,
     pub frame_number: u64,
+    pub assembled_at: Option<Instant>,
     pub rgba: Vec<u8>,
 }
 
 type Queue = Arc<(Mutex<Option<Job>>, Condvar)>;
 type Output = Arc<Mutex<Option<Result<Rendered>>>>;
+pub type FrameNotifier = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Renderer {
     queue: Queue,
@@ -69,7 +74,7 @@ fn scale(resizer: &mut Resizer, job: &Job) -> Result<Vec<u8>> {
             &input,
             &mut output,
             &ResizeOptions::new()
-                .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
+                .resize_alg(ResizeAlg::Convolution(job.filter))
                 .use_alpha(false),
         )
         .map_err(|error| Error::Display(error.to_string()))?;
@@ -78,6 +83,10 @@ fn scale(resizer: &mut Resizer, job: &Job) -> Result<Vec<u8>> {
 
 impl Renderer {
     pub fn new() -> Self {
+        Self::with_notifier(None)
+    }
+
+    pub fn with_notifier(notifier: Option<FrameNotifier>) -> Self {
         let queue: Queue = Arc::new((Mutex::new(None), Condvar::new()));
         let output: Output = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -122,14 +131,22 @@ impl Renderer {
                     generation: job.generation,
                     ticket: job.ticket,
                     frame_number: job.frame_number,
+                    assembled_at: job.assembled_at,
                     rgba,
                 });
-                match outgoing.lock() {
-                    Ok(mut slot) => *slot = Some(result),
+                let wake = match outgoing.lock() {
+                    Ok(mut slot) => {
+                        let wake = slot.is_none();
+                        *slot = Some(result);
+                        wake
+                    }
                     Err(_) => {
                         eprintln!("MacCanvas rendering output was interrupted");
                         return;
                     }
+                };
+                if wake && let Some(notify) = notifier.as_ref() {
+                    notify();
                 }
             }
         });
@@ -215,10 +232,12 @@ mod tests {
             .unwrap();
         let job = Job {
             viewport: Viewport::fit(frame.size, 2560.0, 1440.0, 1.0).unwrap(),
+            filter: FilterType::Lanczos3,
             frame: Arc::new(frame),
             generation: 1,
             ticket: 1,
             frame_number: 1,
+            assembled_at: None,
         };
         let output = scale(&mut Resizer::new(), &job).unwrap();
         assert_eq!(output.len(), 2560 * 1440 * 4);
@@ -240,9 +259,11 @@ mod tests {
                 .request(Job {
                     frame: frame.clone(),
                     viewport: Viewport::fit(frame.size, 32.0, 32.0, 1.0).unwrap(),
+                    filter: FilterType::Bilinear,
                     generation: 1,
                     ticket,
                     frame_number: 1,
+                    assembled_at: None,
                 })
                 .unwrap();
         }
@@ -257,6 +278,35 @@ mod tests {
             }
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn published_resize_wakes_the_reader_between_frames() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let renderer = Renderer::with_notifier(Some(Arc::new(move || {
+            let _ = send.send(());
+        })));
+        let frame = Arc::new(Framebuffer::new(Extent::new(64, 64).unwrap()));
+        let viewport = Viewport::fit(frame.size, 32.0, 32.0, 1.0).unwrap();
+        for ticket in 1..=2 {
+            renderer
+                .request(Job {
+                    frame: frame.clone(),
+                    viewport,
+                    filter: FilterType::Bilinear,
+                    generation: 1,
+                    ticket,
+                    frame_number: ticket,
+                    assembled_at: None,
+                })
+                .unwrap();
+            receive
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let completed = renderer.take().unwrap().unwrap();
+            assert_eq!(completed.ticket, ticket);
+            assert_eq!(completed.rgba.len(), 32 * 32 * 4);
         }
     }
 }

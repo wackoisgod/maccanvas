@@ -182,41 +182,54 @@ impl Keys {
     }
 }
 
-#[derive(Default)]
+// A 4K stream can send hundreds of packets during one NACK round trip.
+// Keep a bounded replay bitmap wide enough for the assembler's repair window.
+const REPLAY_PACKETS: u64 = 4096;
+
 struct Replay {
     highest: Option<u64>,
-    seen: u128,
+    seen: [u64; REPLAY_PACKETS as usize / 64],
+}
+
+impl Default for Replay {
+    fn default() -> Self {
+        Self {
+            highest: None,
+            seen: [0; REPLAY_PACKETS as usize / 64],
+        }
+    }
 }
 
 impl Replay {
     fn accept(&mut self, index: u64) -> bool {
-        match self.highest {
-            None => {
-                self.highest = Some(index);
-                self.seen = 1;
-                true
-            }
-            Some(highest) if index > highest => {
-                let delta = index - highest;
-                self.seen = if delta >= 128 {
-                    1
+        if let Some(highest) = self.highest {
+            if index > highest {
+                if index - highest >= REPLAY_PACKETS {
+                    self.seen.fill(0);
                 } else {
-                    (self.seen << delta) | 1
-                };
-                self.highest = Some(index);
-                true
-            }
-            Some(highest) if highest - index < 128 => {
-                let bit = 1_u128 << (highest - index);
-                if self.seen & bit != 0 {
-                    false
-                } else {
-                    self.seen |= bit;
-                    true
+                    for expired in highest + 1..=index {
+                        let (word, mask) = Self::slot(expired);
+                        self.seen[word] &= !mask;
+                    }
                 }
+                self.highest = Some(index);
+            } else if highest - index >= REPLAY_PACKETS {
+                return false;
             }
-            Some(_) => false,
+        } else {
+            self.highest = Some(index);
         }
+        let (word, mask) = Self::slot(index);
+        let fresh = self.seen[word] & mask == 0;
+        self.seen[word] |= mask;
+        fresh
+    }
+
+    fn slot(index: u64) -> (usize, u64) {
+        (
+            ((index % REPLAY_PACKETS) / 64) as usize,
+            1_u64 << (index % 64),
+        )
     }
 }
 
@@ -509,5 +522,22 @@ mod tests {
             wire[12] ^= 1;
             assert!(receiver.receive(&wire).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn replay_accepts_burst_repair_once_and_expires_old_slots() {
+        let mut replay = Replay::default();
+        assert!(replay.accept(10));
+        assert!(replay.accept(510));
+        assert!(replay.accept(11));
+        assert!(!replay.accept(11));
+        assert!(replay.accept(10 + REPLAY_PACKETS));
+        assert!(!replay.accept(10));
+        assert!(!replay.accept(11));
+        assert!(replay.accept(12));
+        assert!(replay.accept(11 + REPLAY_PACKETS));
+        assert!(replay.accept(10 + 3 * REPLAY_PACKETS));
+        assert!(replay.accept(11 + 2 * REPLAY_PACKETS));
+        assert!(!replay.accept(11 + 2 * REPLAY_PACKETS));
     }
 }

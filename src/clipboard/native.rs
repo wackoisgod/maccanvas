@@ -147,6 +147,14 @@ pub struct Watcher {
 }
 
 impl Watcher {
+    pub fn changed_text(&self, owner: isize) -> Result<Option<(u32, Zeroizing<String>)>> {
+        let sequence = sequence();
+        if self.remote == Some(sequence) || self.sent == Some(sequence) {
+            return Ok(None);
+        }
+        read_snapshot(owner)
+    }
+
     pub fn paste(&self, owner: isize) -> Result<Option<(u32, Zeroizing<String>)>> {
         let sequence = sequence();
         if self.remote == Some(sequence) || self.sent == Some(sequence) {

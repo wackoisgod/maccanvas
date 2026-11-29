@@ -17,6 +17,7 @@ mod annex_b;
 mod color;
 mod error;
 mod ffi;
+mod ffmpeg;
 
 #[cfg(test)]
 mod perf_tests;
@@ -27,6 +28,7 @@ use std::{
 };
 
 pub use error::{Error, Result};
+pub use ffmpeg::{D3d11Surface, DisplayFrame, FfmpegD3d11Decoder, FfmpegDecoder};
 
 pub const MAX_DIMENSION: u32 = 8192;
 pub const MAX_PIXELS: u64 = 16_777_216;
@@ -84,6 +86,23 @@ impl Decoder {
     /// failures after input has been accepted poison it. Empty input is invalid.
     /// Parameter-set-only input and legitimately delayed frames may yield no output.
     pub fn push(&mut self, annex_b: &[u8], pts: i64) -> Result<Vec<DecodedFrame>> {
+        self.push_access_units(annex_b, pts, true)
+    }
+
+    /// Decode pictures for use as references without converting them to RGBA.
+    /// Returns the number of pictures omitted from presentation.
+    pub fn advance(&mut self, annex_b: &[u8], pts: i64) -> Result<u64> {
+        let previous = self.decoded;
+        self.push_access_units(annex_b, pts, false)?;
+        Ok(self.decoded - previous)
+    }
+
+    fn push_access_units(
+        &mut self,
+        annex_b: &[u8],
+        pts: i64,
+        convert: bool,
+    ) -> Result<Vec<DecodedFrame>> {
         self.ensure_usable()?;
         if self.flushed {
             return Err(Error::Flushed);
@@ -104,7 +123,7 @@ impl Decoder {
                 })?;
             }
             check_native(unsafe { ffi::nh_end_frame(self.native.as_ptr()) })?;
-            self.drain(false)
+            self.drain(false, convert)
         })();
         if result.is_err() {
             self.poisoned = true;
@@ -123,7 +142,7 @@ impl Decoder {
         }
         let result = (|| {
             check_native(unsafe { ffi::nh_flush(self.native.as_ptr()) })?;
-            let frames = self.drain(true)?;
+            let frames = self.drain(true, true)?;
             if self.submitted != self.decoded {
                 return Err(Error::IncompleteStream {
                     submitted: self.submitted,
@@ -147,9 +166,10 @@ impl Decoder {
         }
     }
 
-    fn drain(&mut self, flushing: bool) -> Result<Vec<DecodedFrame>> {
+    fn drain(&mut self, flushing: bool, convert: bool) -> Result<Vec<DecodedFrame>> {
         let mut frames = Vec::new();
         let mut output_bytes = 0_usize;
+        let mut output_frames = 0_usize;
         for _ in 0..(annex_b::MAX_NALS * 4 + 512) {
             let mut more = 0;
             let code = unsafe { ffi::nh_decode(self.native.as_ptr(), &mut more) };
@@ -159,28 +179,28 @@ impl Decoder {
             if !matches!(code, 0 | 9 | 13) {
                 return Err(native_error(code));
             }
-            let previous = frames.len();
+            let previous = output_frames;
             loop {
                 let image = unsafe { ffi::nh_picture(self.native.as_ptr()) };
                 let Some(image) = (unsafe { image.as_ref() }) else {
                     break;
                 };
-                // The native picture remains valid until release; copy only its
-                // visible row spans, not stride*height from a cropped plane origin.
-                let frame = color::copy_frame(image);
+                let frame = convert.then(|| color::copy_frame(image)).transpose();
                 unsafe { ffi::nh_release(self.native.as_ptr()) };
-                let frame = frame?;
-                output_bytes = output_bytes
-                    .checked_add(frame.rgba.len())
-                    .filter(|&bytes| bytes <= MAX_OUTPUT_BYTES)
-                    .ok_or(Error::ResourceLimit("output exceeds 256 MiB in one call"))?;
-                if frames.len() == MAX_OUTPUT_FRAMES {
+                if output_frames == MAX_OUTPUT_FRAMES {
                     return Err(Error::ResourceLimit(
                         "more than 256 output frames in one call",
                     ));
                 }
-                frames.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
-                frames.push(frame);
+                if let Some(frame) = frame? {
+                    output_bytes = output_bytes
+                        .checked_add(frame.rgba.len())
+                        .filter(|&bytes| bytes <= MAX_OUTPUT_BYTES)
+                        .ok_or(Error::ResourceLimit("output exceeds 256 MiB in one call"))?;
+                    frames.try_reserve(1).map_err(|_| Error::AllocationFailed)?;
+                    frames.push(frame);
+                }
+                output_frames += 1;
                 self.decoded += 1;
             }
             match code {
@@ -190,7 +210,7 @@ impl Decoder {
                     ));
                 }
                 13 => return Ok(frames),
-                9 if frames.len() == previous => {
+                9 if output_frames == previous => {
                     return Err(Error::ResourceLimit(
                         "native picture buffer is full without output",
                     ));
@@ -207,8 +227,7 @@ impl Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        // Context cleanup is infallible for an owned, initialized decoder. There
-        // is no decoding in Drop and no external/native worker threads to detach.
+        // libde265 joins its internal filter workers when freeing the context.
         unsafe { ffi::nh_free(self.native.as_ptr()) };
     }
 }

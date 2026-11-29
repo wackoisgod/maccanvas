@@ -4,10 +4,15 @@ MacCanvas uses macOS Screen Sharing for the desktop and standard SSH/SFTP for
 encrypted file transfer. No extra Mac application or Windows helper executable
 is installed.
 
-## VNC clipboard
+## High Performance clipboard
 
-HEVC sessions use the encrypted SSH clipboard described below. Automatic VNC
-clipboard sharing is available in the standard VNC modes.
+HEVC sessions share Unicode plain text and web URLs over the encrypted Apple
+Screen Sharing connection. Copy in the Mac window and paste in Windows as usual.
+Ctrl+V in the connected viewer sends Windows text before forwarding the paste to
+the Mac when **Ctrl shortcuts act as Command** is enabled. You can also share,
+pause, copy, or paste from the **Clipboard** toolbar panel.
+
+## Standard VNC clipboard
 
 1. Connect to the Mac.
 2. Before SSH is connected, click **Copy Mac** in the toolbar to open the Clipboard
@@ -111,9 +116,9 @@ signed checksum or an APFS snapshot. Avoid transferring a file while another
 application is modifying it. A trusted host key authenticates the server; it
 does not prove that the server or its filesystem is uncompromised.
 
-## Encrypted Unicode clipboard
+## Encrypted Unicode clipboard over SSH
 
-Use **Copy Mac** or **Send Windows**, each with a clipboard icon, in the main toolbar.
+In a standard VNC session, use **Copy Mac** or **Send Windows** in the main toolbar.
 The first action opens SSH authentication. After a successful connection the
 Clipboard panel closes and completes that action; subsequent clicks reuse SSH
 without reopening the panel. Closing authentication before connecting cancels

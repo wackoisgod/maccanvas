@@ -23,11 +23,50 @@ use crate::{
     telemetry::Metered,
 };
 
-use super::{crypto::Records, cursor, offers};
+use super::{crypto::Records, cursor, offers, pasteboard};
 
 const ENCODINGS: [i32; 13] = [
     1010, 1011, 1002, 6, 16, 1104, 1100, -223, 1101, 1105, 1107, 1109, 1110,
 ];
+
+pub(super) const VIRTUAL_1440P: Extent = Extent {
+    width: 2560,
+    height: 1440,
+};
+
+fn advertises_display_configuration(name_field: &[u8]) -> bool {
+    // Apple ServerInit has a two-byte status, four-byte flags, then an
+    // MSB-first command bitmap. The display command is 0x1d.
+    name_field.len() >= 22 && name_field.starts_with(&[0, 0]) && name_field[9] & 0x04 != 0
+}
+
+pub(super) fn virtual_display_configuration() -> Vec<u8> {
+    // One Retina virtual display, using the layouts documented by iShareScreen
+    // and exercised by OpenScreens. All multibyte fields are big-endian.
+    const RECORD: u16 = 156 + 28;
+    let mut bytes = Vec::with_capacity(12 + usize::from(RECORD));
+    bytes.extend_from_slice(&[0x1d, 0]);
+    bytes.extend_from_slice(&(RECORD + 8).to_be_bytes());
+    bytes.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&RECORD.to_be_bytes());
+    bytes.extend_from_slice(b"MacCanvas 1440p");
+    bytes.resize(12 + 122, 0);
+    let width = VIRTUAL_1440P.width;
+    let height = VIRTUAL_1440P.height;
+    let millimeters = |pixels| ((pixels / 2) as f32 * (25.4 / 110.0)).to_bits();
+    for value in [1, 0, millimeters(width), millimeters(height), 8192, 8192] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(&[0; 4]); // Current and preferred mode both select the sole mode.
+    bytes.extend_from_slice(&7_u32.to_be_bytes()); // Virtual display identifier.
+    bytes.extend_from_slice(&1_u16.to_be_bytes());
+    for value in [width, height, width / 2, height / 2] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(&60_f64.to_bits().to_be_bytes());
+    bytes.extend_from_slice(&0_u32.to_be_bytes()); // SDR mode.
+    bytes
+}
 
 fn failed(message: &str) -> Error {
     Error::Protocol(format!("Apple HEVC: {message}"))
@@ -170,6 +209,11 @@ pub(super) struct Channel {
     fallback: Decoder,
     cursor_cache: cursor::Cache,
     cursor: Option<cursor::Update>,
+    pasteboard: pasteboard::Incoming,
+    clipboard_enabled: bool,
+    clipboard_requested: Option<Instant>,
+    clipboard: Option<Zeroizing<String>>,
+    pub virtual_display_supported: bool,
 }
 
 impl Channel {
@@ -185,8 +229,9 @@ impl Channel {
         let mut format = [0; 16];
         stream.read_exact(&mut format)?;
         let name_size = integer(&mut stream)? as usize;
-        let name =
-            crate::protocol::desktop_name(&read_bytes(&mut stream, name_size, 1_048_576)?, true)?;
+        let name_field = read_bytes(&mut stream, name_size, 1_048_576)?;
+        let virtual_display_supported = advertises_display_configuration(&name_field);
+        let name = crate::protocol::desktop_name(&name_field, true)?;
         stream.write_all(&viewer_info())?;
         stream.write_all(&[0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1])?;
         stream.flush()?;
@@ -254,6 +299,11 @@ impl Channel {
                 fallback: Decoder::new(size),
                 cursor_cache: cursor::Cache::default(),
                 cursor: None,
+                pasteboard: pasteboard::Incoming::default(),
+                clipboard_enabled: false,
+                clipboard_requested: None,
+                clipboard: None,
+                virtual_display_supported,
             },
             ServerInfo { size, name },
         ))
@@ -261,6 +311,56 @@ impl Channel {
 
     pub fn take_cursor(&mut self) -> Option<cursor::Update> {
         self.cursor.take()
+    }
+
+    pub fn share_clipboard(&mut self, enabled: bool) -> Result<()> {
+        if self.clipboard_enabled == enabled {
+            return Ok(());
+        }
+        self.send(&pasteboard::monitor(enabled))?;
+        self.clipboard_enabled = enabled;
+        self.clipboard_requested = None;
+        if !enabled {
+            self.clipboard = None;
+            self.pasteboard.discard();
+        }
+        Ok(())
+    }
+
+    pub fn request_clipboard(&mut self) -> Result<()> {
+        if self.clipboard_enabled
+            && !self.pasteboard.in_progress()
+            && self
+                .clipboard_requested
+                .is_none_or(|time| time.elapsed() >= Duration::from_secs(2))
+        {
+            self.send(&pasteboard::FETCH)?;
+            self.clipboard_requested = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    pub fn take_clipboard(&mut self) -> Option<Zeroizing<String>> {
+        self.clipboard.take()
+    }
+
+    pub fn send_clipboard(&mut self, text: &str) -> Result<()> {
+        if !self.clipboard_enabled {
+            return Err(Error::Clipboard(
+                "Text clipboard sharing is disabled".into(),
+            ));
+        }
+        let wire = pasteboard::send_text(text)?;
+        let records = wire.chunks(60_000);
+        if self.output.len() + records.len() > 256 {
+            return Err(Error::Clipboard(
+                "The Mac clipboard send queue is full".into(),
+            ));
+        }
+        for record in records {
+            self.output.push_back(self.cipher.encrypt(record)?);
+        }
+        self.flush()
     }
 
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
@@ -374,6 +474,15 @@ impl Channel {
     }
 
     fn message(&mut self, body: &[u8], notices: &mut Vec<Notice>) -> Result<()> {
+        if self.pasteboard.in_progress() || body.first() == Some(&pasteboard::SEND) {
+            if let Some(text) = self.pasteboard.push(body, self.clipboard_enabled) {
+                self.clipboard = Some(text);
+            }
+            if !self.pasteboard.in_progress() {
+                self.clipboard_requested = None;
+            }
+            return Ok(());
+        }
         let Some(&kind) = body.first() else {
             return Err(failed("empty authenticated control message"));
         };
@@ -455,7 +564,8 @@ impl Channel {
                     }
                 }
             }
-            1 | 2 | 3 | 0x14 | 0x1f => (),
+            0x14 if body.get(6..8) == Some(&[0, 2]) => self.request_clipboard()?,
+            1 | 2 | 3 | 0x14 => (),
             _ => notices.push(Notice::Unsupported(i32::from(kind))),
         }
         Ok(())
@@ -491,4 +601,29 @@ pub(super) fn wait_canvas(
         "the Mac did not accept HEVC streaming; this requires a compatible Mac with an active desktop"
             .into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_display_message_advertises_one_1440p_retina_mode() {
+        let packet = virtual_display_configuration();
+        assert_eq!(packet.len(), 196);
+        assert_eq!(&packet[..12], &[0x1d, 0, 0, 192, 0, 1, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(&packet[12..14], &184_u16.to_be_bytes());
+        assert_eq!(&packet[134..138], &1_u32.to_be_bytes());
+        assert_eq!(&packet[158..162], &[0; 4]);
+        assert_eq!(&packet[162..168], &[0, 0, 0, 7, 0, 1]);
+        assert_eq!(
+            &packet[168..184],
+            &[0, 0, 10, 0, 0, 0, 5, 160, 0, 0, 5, 0, 0, 0, 2, 208]
+        );
+        let mut capabilities = [0; 22];
+        assert!(!advertises_display_configuration(&capabilities));
+        capabilities[9] = 4;
+        assert!(advertises_display_configuration(&capabilities));
+        assert!(!advertises_display_configuration(&capabilities[..10]));
+    }
 }

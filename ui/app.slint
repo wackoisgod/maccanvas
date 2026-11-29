@@ -1,7 +1,7 @@
 import { LineEdit, ComboBox, ScrollView, Palette } from "std-widgets.slint";
 import { GlassTheme, GlassPanel, Button, CheckBox, Slider } from "glass.slint";
 import { AboutOverlay } from "about.slint";
-import { ClipboardOverlay } from "clipboard.slint";
+import { ClipboardOverlay, HighPerformanceClipboardOverlay } from "clipboard.slint";
 import { AudioOverlay } from "audio.slint";
 import { FilesOverlay, FileRow } from "files.slint";
 
@@ -150,6 +150,10 @@ export component App inherits Window {
     in-out property <bool> manual-bandwidth: false;
     in-out property <string> target-mbps: "10";
     in-out property <bool> manual-hevc-bitrate: false;
+    in-out property <bool> virtual-1440p: false;
+    in-out property <bool> planar-fit: false;
+    in-out property <int> hevc-color-index: 0;
+    in property <bool> automatic-hevc-420: false;
     in-out property <string> hevc-mbps: "60";
     in-out property <string> max-fps: "60";
     in property <string> encoding-description;
@@ -203,6 +207,7 @@ export component App inherits Window {
     callback open-logs();
     callback clipboard-changed();
     callback paste-windows-text();
+    callback copy-host-text();
     callback open-clipboard();
     callback close-clipboard();
     callback open-files();
@@ -270,13 +275,18 @@ export component App inherits Window {
                 Rectangle { horizontal-stretch: 1; background: transparent; }
                 Button { text: "Quality"; icon: @image-url("../assets/tune.svg"); accessible-label: "Stream quality"; clicked => { root.quality-open = true; root.release-input(); } }
                 Button { icon: @image-url("../assets/audio.svg"); accessible-label: "Audio playback"; quiet: root.audio-muted; clicked => { root.audio-open = true; root.release-input(); } }
-                Button {
+                if root.hevc-active : Button {
+                    text: "Clipboard"; icon: @image-url("../assets/clipboard.svg");
+                    enabled: root.connected;
+                    clicked => { root.open-clipboard(); }
+                }
+                if !root.hevc-active : Button {
                     text: "Copy Mac"; icon: @image-url("../assets/clipboard.svg");
                     accessible-label: "Copy Mac text to Windows clipboard";
                     enabled: root.connected && !root.files-busy && !root.files-connecting && !root.files-key-pending;
                     clicked => { root.files-copy-text(); }
                 }
-                Button {
+                if !root.hevc-active : Button {
                     text: "Send Windows"; icon: @image-url("../assets/clipboard.svg");
                     accessible-label: "Send Windows text to Mac clipboard";
                     enabled: root.connected && !root.files-busy && !root.files-connecting && !root.files-key-pending;
@@ -603,6 +613,18 @@ export component App inherits Window {
                         }
                         if root.encoding-index >= 2 : CheckBox { text: "Use a manual bandwidth target"; checked <=> root.manual-bandwidth; }
                         if root.encoding-index < 2 : CheckBox { text: "Use a manual HEVC bitrate ceiling"; checked <=> root.manual-hevc-bitrate; }
+                        if root.encoding-index < 2 : CheckBox { text: "1440p virtual Mac desktop (experimental)"; checked <=> root.virtual-1440p; }
+                        if root.encoding-index < 2 && root.virtual-1440p : Text { text: "Requests a separate 2560 × 1440 Retina desktop. Applying reconnects and may change what the Mac's physical screen shows."; color: root.muted; font-size: 11px; wrap: word-wrap; }
+                        if root.encoding-index < 2 : HorizontalLayout {
+                            spacing: 8px;
+                            Caption { text: "HEVC color mode"; }
+                            ComboBox {
+                                accessible-label: "HEVC color mode";
+                                model: [root.automatic-hevc-420 ? "Automatic (hardware 4:2:0)" : "Automatic", "Hardware 4:2:0", "Standard HEVC"];
+                                current-index <=> root.hevc-color-index;
+                            }
+                        }
+                        if root.encoding-index < 2 && (root.hevc-color-index == 2 || (root.hevc-color-index == 0 && !root.automatic-hevc-420)) : CheckBox { text: "Scale small FFmpeg windows before color conversion"; checked <=> root.planar-fit; }
                         if root.manual-hevc-bitrate && root.encoding-index < 2 : HorizontalLayout {
                             Caption { text: "HEVC bitrate (Mbps)"; }
                             LineEdit { accessible-label: "HEVC bitrate Mbps"; text <=> root.hevc-mbps; input-type: InputType.decimal; }
@@ -665,8 +687,16 @@ export component App inherits Window {
         open-logs => { root.open-logs(); }
     }
 
-    if root.clipboard-open : ClipboardOverlay {
-        shared <=> root.clipboard-shared; mode: root.clipboard-mode; vnc-available: !root.hevc-active;
+    if root.clipboard-open && root.hevc-active : HighPerformanceClipboardOverlay {
+        shared <=> root.clipboard-shared;
+        changed => { root.clipboard-changed(); }
+        close => { root.close-clipboard(); }
+        copy-text => { root.copy-host-text(); }
+        paste-text => { root.paste-windows-text(); }
+    }
+
+    if root.clipboard-open && !root.hevc-active : ClipboardOverlay {
+        shared <=> root.clipboard-shared; mode: root.clipboard-mode; vnc-available: true;
         host: root.files-host; port <=> root.files-port; username <=> root.files-username; password <=> root.files-password;
         has-saved: root.files-has-saved; use-saved <=> root.files-use-saved; connected: root.files-connected;
         connecting: root.files-connecting; busy: root.files-busy; key-pending: root.files-key-pending;

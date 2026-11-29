@@ -130,6 +130,8 @@ pub struct Settings {
     pub audio: crate::audio::Settings,
     #[serde(default)]
     pub clipboard_enabled: bool,
+    #[serde(default = "enabled")]
+    pub hevc_clipboard_enabled: bool,
     #[serde(default)]
     pub ssh_host_keys: Vec<SshHostKey>,
 }
@@ -151,12 +153,21 @@ impl Default for Settings {
             streaming: StreamSettings::default(),
             audio: crate::audio::Settings::default(),
             clipboard_enabled: false,
+            hevc_clipboard_enabled: true,
             ssh_host_keys: Vec::new(),
         }
     }
 }
 
 impl Settings {
+    pub fn clipboard_for(&self, hevc: bool) -> bool {
+        if hevc {
+            self.hevc_clipboard_enabled
+        } else {
+            self.clipboard_enabled
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.streaming.validate()?;
         self.audio.validate()?;

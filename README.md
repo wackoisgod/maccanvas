@@ -167,26 +167,26 @@ The optional converter uses standard LOAS/WAVE pipes, not a linked viewer codec.
 
 ## Clipboard and files
 
-Before SSH is connected, click **Copy Mac** to open the Clipboard authentication
-panel and enable optional VNC plain-text sharing. Ctrl+V sends Windows text
-when pasting into the Mac; incoming Mac text can replace your Windows clipboard.
-Standard VNC supports Latin-1; Unicode requires a negotiated UTF-8 extension.
-HEVC sessions use the encrypted SSH clipboard instead of VNC clipboard sharing.
+High Performance sessions share plain text and web URLs over Apple's encrypted
+Screen Sharing connection. Copy in the Mac window as usual. Press Ctrl+V in the
+Mac window to send Windows text and paste it. Open **Clipboard** to pause
+sharing or explicitly copy from the Mac or paste from Windows.
 
-For encrypted Unicode copy/paste, use **Copy Mac** and **Send Windows** (each with
-a clipboard icon) in the main toolbar alongside Quality, Audio, and Files.
+For a standard VNC session, click **Copy Mac** to open the Clipboard panel and
+enable optional VNC text sharing. Standard VNC supports Latin-1. Unicode
+requires a negotiated UTF-8 extension. **Copy Mac** and **Send Windows** in a
+standard VNC session also provide encrypted Unicode text access over SSH.
 The first action opens
 **Clipboard** for SSH authentication; after connecting, the panel closes and
 the requested action runs. Later actions reuse the connection without a dialog.
 **Send Windows** updates the Mac clipboard; use Ctrl+V in the Mac app to paste.
 With **Ctrl shortcuts act as Command** enabled, Ctrl+F, Ctrl+C, and Ctrl+V
 send the corresponding Mac Command shortcuts while the remote desktop is focused.
-Use **Files** for file transfers. Both panels share one SSH
-connection, including the same login and host-key verification. Closing a panel
-keeps the established SSH connection open.
+Use **Files** for SFTP file transfers. The standard VNC clipboard panel and Files
+share a single SSH connection. Closing either panel keeps that connection open.
 
-Enable **Remote Login** in the Mac's Sharing settings. Verify the SSH fingerprint
-before trusting a new Mac. Saved Mac logins require fresh Windows Hello approval.
+For SSH, enable **Remote Login** in the Mac's Sharing settings and verify the SSH
+fingerprint before trusting a new Mac. Saved Mac logins require fresh Windows Hello approval.
 
 Send or receive single files without overwriting existing files. Uploads are
 SHA-256 checked by reading them back before the final file is created.
@@ -278,13 +278,41 @@ launching; remove it with `Remove-Item Env:MACCANVAS_VIDEO_DECODER` to return to
 automatic selection. `SLINT_BACKEND=winit-software` selects software UI rendering.
 Use `MACCANVAS_VIDEO_DECODER=d3d11` to test the Intel/AMD-first D3D11 path on a
 hybrid system, or `MACCANVAS_VIDEO_DECODER=nvdec` to test NVIDIA NVDEC only.
+To compare FFmpeg software decoding, build the optional bridge alongside `maccanvas.exe`
+with `scripts/build-ffmpeg-decoder.ps1 -Sdk <FFmpeg-8.x-shared-SDK> -Destination <viewer-folder>`.
+Use an x64 Windows shared SDK with `include`, `lib`, and `bin` directories. Launch the
+`Launch-FFmpeg.cmd` beside the viewer, or set `MACCANVAS_VIDEO_DECODER=ffmpeg` before launching it.
+The viewer labels this session **FFmpeg CPU**, and `--video-info` reports any bridge load error.
+
+HEVC session logs include five-second rates for assembled, decoded and presented
+frames, plus p95 frame spacing, assembly-to-presentation time for software frames,
+and the Windows viewport size.
+
+Under **Quality → HEVC color mode**, **Automatic** selects the tested Radeon
+8060S HEVC Main hardware path when Windows selects that GPU and MacCanvas can
+open the optional FFmpeg bridge. It prefers direct GPU presentation on that
+configuration. **Hardware 4:2:0** explicitly requests a single-picture HEVC Main
+stream from the Mac's built-in High Performance Screen Sharing. That option
+requires the FFmpeg bridge and a Windows GPU with D3D11VA HEVC Main support.
+Both show **D3D11 4:2:0** after the hardware decoder produces a frame. Chroma
+subsampling can soften colored text. Choose **Standard HEVC** to use the
+original HEVC negotiation. Applying a color mode reconnects.
+
+**Scale small FFmpeg windows
+before color conversion** applies live to 4:4:4 viewports up to 640,000 pixels.
+**1440p virtual Mac desktop (experimental)** reconnects and requests a 2560 × 1440
+Retina desktop using the Mac's built-in High Performance server. A confirmed virtual
+desktop is recorded as `media.hevc.virtual_display.active`. The display command is
+documented in [iShareScreen](https://github.com/renegadelink/iShareScreen/blob/main/docs/apple_vnc_rfc.md#109-dynamic-resolution-in-media-mode)
+and [OpenScreens](https://github.com/burakgon/OpenScreens/blob/main/docs/apple-screen-sharing-notes.md#virtual-displays).
 These are explicit diagnostic overrides; unset the variable or use `auto` to
 follow Windows' GPU selection.
-GPU decoding and color conversion use NVDEC or D3D11, followed by a readback for
-the Slint GPU renderer. Direct D3D11/OpenGL texture sharing is experimental and
-disabled by default after failing live presentation testing; it can be requested
-with `MACCANVAS_GPU_PRESENTATION=shared` for diagnostics only. Unsupported streams
-or hardware decode errors fall back to libde265. HEVC frames use a bounded
+Windows GPU decoding and color conversion use NVDEC or D3D11. To request
+presentation without CPU readback, set `MACCANVAS_GPU_PRESENTATION=shared`
+before starting the viewer. MacCanvas requests desktop OpenGL and shares the
+D3D11 texture with Slint. If sharing fails, the viewer uses GPU readback and
+records `media.hevc.presentation.fallback`. Set `MACCANVAS_GPU_PRESENTATION=readback`
+to override automatic sharing. HEVC frames use a bounded
 latest-frame pacer, and cached Mac cursor shapes are drawn locally.
 
 Protocol references and prior art: [TigerVNC](https://tigervnc.org/),

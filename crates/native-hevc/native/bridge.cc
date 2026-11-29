@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <new>
+#include <thread>
 
 namespace {
 constexpr int allocation_limit = -1;
@@ -59,6 +60,11 @@ void* nh_new(int* error) noexcept {
                             DE265_DECODER_PARAM_SUPPRESS_FAULTY_PICTURES, 1);
     de265_set_parameter_bool(decoder->context,
                             DE265_DECODER_PARAM_BOOL_SEI_CHECK_HASH, 1);
+    // Even without wavefronts or tiles, libde265 can parallelize in-loop filters.
+    const unsigned int cores = std::thread::hardware_concurrency();
+    if (cores >= 4) {
+      de265_start_worker_threads(decoder->context, cores >= 8 ? 4 : 2);
+    }
     return DE265_OK;
   });
   if (*error != DE265_OK) {
@@ -104,7 +110,11 @@ int nh_decode(void* opaque, int* more) noexcept {
 
 int nh_warning(void* opaque) noexcept {
   auto* decoder = static_cast<Decoder*>(opaque);
-  return de265_get_warning(decoder->context);
+    int warning;
+    do {
+      warning = de265_get_warning(decoder->context);
+    } while (warning == DE265_WARNING_NO_WPP_CANNOT_USE_MULTITHREADING);
+    return warning;
 }
 
 const de265_image* nh_picture(void* opaque) noexcept {

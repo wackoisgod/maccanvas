@@ -105,6 +105,26 @@ fn decodes_real_rext_444_8bit_immediately_with_full_range_bt709() {
 }
 
 #[test]
+fn skipping_presentation_keeps_inter_picture_references() {
+    let units = access_units(MAIN_420);
+    let mut reference = Decoder::new().unwrap();
+    let mut skipping = Decoder::new().unwrap();
+    let mut skipped = 0;
+    for (index, unit) in units.iter().enumerate() {
+        let frames = reference.push(unit, index as i64).unwrap();
+        if index < 4 {
+            let omitted = skipping.advance(unit, index as i64).unwrap();
+            assert_eq!(omitted, frames.len() as u64);
+            skipped += omitted;
+        } else {
+            assert_eq!(skipping.push(unit, index as i64).unwrap(), frames);
+        }
+    }
+    assert!(skipped > 0);
+    assert_eq!(skipping.flush().unwrap(), reference.flush().unwrap());
+}
+
+#[test]
 fn decodes_real_4k_444_quadrants_without_flush() {
     assert!(
         REXT_444_4K.len() <= 128 * 1024,

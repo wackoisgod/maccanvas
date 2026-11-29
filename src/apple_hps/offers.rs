@@ -59,6 +59,14 @@ impl Offers {
     }
 
     pub fn with_bank(alternate: bool, audio: bool, video_bitrate_bps: u32) -> Result<Self> {
+        Self::build(alternate, audio, video_bitrate_bps, false)
+    }
+
+    pub fn hevc_420(audio: bool, video_bitrate_bps: u32) -> Result<Self> {
+        Self::build(false, audio, video_bitrate_bps, true)
+    }
+
+    fn build(alternate: bool, audio: bool, video_bitrate_bps: u32, hevc_420: bool) -> Result<Self> {
         let audio_ssrc = random_u32()?;
         let video_ssrc = random_u32()?;
         let key = || -> Result<Zeroizing<[u8; 46]>> {
@@ -68,8 +76,15 @@ impl Offers {
             Ok(value)
         };
         Ok(Self {
-            audio: offer(false, audio_ssrc, alternate, audio, 0)?,
-            video: offer(true, video_ssrc, alternate, audio, video_bitrate_bps)?,
+            audio: offer(false, audio_ssrc, alternate, audio, 0, false)?,
+            video: offer(
+                true,
+                video_ssrc,
+                alternate,
+                audio,
+                video_bitrate_bps,
+                hevc_420,
+            )?,
             audio_ssrc,
             video_ssrc,
             audio_send: key()?,
@@ -111,11 +126,12 @@ fn offer(
     alternate: bool,
     audio: bool,
     video_bitrate_bps: u32,
+    hevc_420: bool,
 ) -> Result<Vec<u8>> {
     let mut description = Vec::new();
     number(&mut description, 1, u64::from(session));
     if video {
-        number(&mut description, 2, 1);
+        number(&mut description, 2, u64::from(!hevc_420));
         let mut bank = Vec::new();
         // Host releases disagree on bank IDs; output NALs are verified before use.
         number(&mut bank, 1, if alternate { 123 } else { 100 });
@@ -132,13 +148,21 @@ fn offer(
             3,
             if alternate {
                 b"FLS;MS:-1;LF:-1;CABAC;POS:0;EOD:1;HTS:2;RR:3;AR:16/9,5/8;XR:16/9,5/8;"
+            } else if hevc_420 {
+                b"FLS;LF:-1;POS:5;EOD:1;HTS:2;RR:3;POSE:4;SW:0;AR:16/9,5/8;XR:16/9,5/8;"
             } else {
                 b"FLS;LF:-1;POS:5;EOD:1;HTS:2;RR:3;POSE:4;AR:16/9,5/8;XR:16/9,5/8;"
             },
         );
         number(&mut bank, 4, if alternate { 1 } else { 14 });
         bytes(&mut description, 3, &bank);
-        for (field, value) in [(6, 1), (7, 0), (8, 63), (9, 1), (12, 1)] {
+        for (field, value) in [
+            (6, 1),
+            (7, u64::from(hevc_420)),
+            (8, if hevc_420 { 3 } else { 63 }),
+            (9, 1),
+            (12, 1),
+        ] {
             number(&mut description, field, value);
         }
     } else {
@@ -184,7 +208,11 @@ fn offer(
         };
         number(&mut tier, 2, rate);
         if let Some(cap) = cap {
-            number(&mut tier, 3, cap);
+            number(
+                &mut tier,
+                3,
+                if hevc_420 && cap == 12288 { 4096 } else { cap },
+            );
         }
         bytes(&mut media, 9, &tier);
     }
@@ -216,8 +244,23 @@ fn offer(
     );
     plist.insert(
         "avcMediaStreamNegotiatorMode".into(),
-        Value::Integer((if video { 7_u64 } else { 8 }).into()),
+        Value::Integer(
+            (if hevc_420 {
+                9_u64
+            } else if video {
+                7
+            } else {
+                8
+            })
+            .into(),
+        ),
     );
+    if hevc_420 {
+        plist.insert(
+            "avcMediaStreamNegotiatorDirection".into(),
+            Value::Integer(2_u64.into()),
+        );
+    }
     plist.insert(BLOB.into(), Value::Data(compressed));
     plist.insert(
         "avcMediaStreamOptionCallID".into(),
@@ -409,6 +452,56 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn hardware_420_requests_nearby_main_profile_with_one_picture() {
+        let offers = Offers::hevc_420(false, 0).unwrap();
+        let video = Value::from_reader(Cursor::new(&offers.video)).unwrap();
+        let video = video.as_dictionary().unwrap();
+        assert_eq!(
+            video["avcMediaStreamNegotiatorMode"].as_unsigned_integer(),
+            Some(9)
+        );
+        assert_eq!(
+            video["avcMediaStreamNegotiatorDirection"].as_unsigned_integer(),
+            Some(2)
+        );
+        let mut blob = Vec::new();
+        ZlibDecoder::new(video[BLOB].as_data().unwrap())
+            .read_to_end(&mut blob)
+            .unwrap();
+        let video_fields = fields(&blob).unwrap();
+        let description = video_fields
+            .iter()
+            .find_map(|field| match field {
+                Field::Bytes(5, description) => Some(fields(description).unwrap()),
+                _ => None,
+            })
+            .unwrap();
+        for (id, expected) in [(2, 0), (6, 1), (8, 3)] {
+            assert!(description.iter().any(|field| matches!(field, Field::Number(field, value) if *field == id && *value == expected)));
+        }
+        let banks: Vec<_> = description
+            .iter()
+            .filter_map(|field| match field {
+                Field::Bytes(3, bank) => Some(fields(bank).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(banks.len(), 1);
+        assert!(
+            banks[0]
+                .iter()
+                .any(|field| matches!(field, Field::Number(1, 100)))
+        );
+        assert!(banks[0].iter().any(|field| matches!(field, Field::Bytes(3, features) if features.windows(5).any(|feature| feature == b"SW:0;"))));
+        assert!(
+            video_fields
+                .iter()
+                .any(|field| matches!(field, Field::Bytes(9, tier)
+            if fields(tier).unwrap().iter().any(|entry| matches!(entry, Field::Number(3, 4096)))))
+        );
     }
 
     #[test]
