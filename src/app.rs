@@ -864,6 +864,7 @@ fn stream_form(app: &App, settings: StreamSettings) {
     app.set_jpeg_quality(f32::from(settings.jpeg_quality));
     app.set_manual_bandwidth(settings.target_kbps != 0);
     app.set_manual_hevc_bitrate(settings.hevc_bitrate_bps != 0);
+    app.set_virtual_1440p(settings.virtual_1440p);
     app.set_hevc_mbps(
         if settings.hevc_bitrate_bps == 0 {
             "60".to_owned()
@@ -918,6 +919,7 @@ fn read_stream_form(app: &App) -> Result<StreamSettings> {
         } else {
             0
         },
+        virtual_1440p: encoding.is_hevc() && app.get_virtual_1440p(),
         max_fps: app
             .get_max_fps()
             .parse::<u16>()

@@ -258,7 +258,8 @@ impl Session {
             && self.requires_reconnect(settings)
         {
             return Err(Error::Configuration(
-                "Changing transports, HEVC presets or the HEVC bitrate ceiling requires restarting the stream".into(),
+                "Changing the transport or HEVC connection settings requires restarting the stream"
+                    .into(),
             ));
         }
         self.post(WriterCommand::Input(command))

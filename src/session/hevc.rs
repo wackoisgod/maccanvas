@@ -103,6 +103,11 @@ pub(super) fn run(
     let mut profile = Some(request.profile);
     let mut credentials = Some(credentials);
     while !control.cancelled.load(Ordering::Acquire) {
+        if let Some(warning) = client.take_virtual_warning() {
+            events
+                .send((request.generation, Event::Warning(warning)))
+                .map_err(|_| Error::Protocol("Connection window closed".into()))?;
+        }
         while let Some(status) = client.audio_status()? {
             events
                 .send((request.generation, Event::Audio(status)))

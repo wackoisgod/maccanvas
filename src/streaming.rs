@@ -130,6 +130,8 @@ pub struct StreamSettings {
     pub target_kbps: u32,
     pub hevc_bitrate_bps: u32,
     pub max_fps: u16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_1440p: bool,
 }
 
 impl Default for StreamSettings {
@@ -141,6 +143,7 @@ impl Default for StreamSettings {
             target_kbps: 0,
             hevc_bitrate_bps: 0,
             max_fps: 60,
+            virtual_1440p: false,
         }
     }
 }
@@ -148,7 +151,9 @@ impl Default for StreamSettings {
 impl StreamSettings {
     pub fn requires_reconnect(self, next: Self) -> bool {
         self.encoding.requires_reconnect(next.encoding)
-            || (self.encoding.is_hevc() && self.hevc_bitrate_bps != next.hevc_bitrate_bps)
+            || (self.encoding.is_hevc()
+                && (self.hevc_bitrate_bps != next.hevc_bitrate_bps
+                    || self.virtual_1440p != next.virtual_1440p))
     }
 
     pub fn validate_authentication(self, authentication: crate::profiles::AuthMode) -> Result<()> {
@@ -162,6 +167,11 @@ impl StreamSettings {
     }
 
     pub fn validate(self) -> Result<()> {
+        if !self.encoding.is_hevc() && self.virtual_1440p {
+            return Err(Error::Configuration(
+                "The selected video options require HEVC".into(),
+            ));
+        }
         if self.encoding.is_hevc() && self.target_kbps != 0 {
             return Err(Error::Configuration(
                 "Use the HEVC bitrate ceiling instead of the VNC request-bandwidth target".into(),

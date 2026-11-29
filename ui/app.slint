@@ -150,6 +150,7 @@ export component App inherits Window {
     in-out property <bool> manual-bandwidth: false;
     in-out property <string> target-mbps: "10";
     in-out property <bool> manual-hevc-bitrate: false;
+    in-out property <bool> virtual-1440p: false;
     in-out property <string> hevc-mbps: "60";
     in-out property <string> max-fps: "60";
     in property <string> encoding-description;
@@ -603,6 +604,8 @@ export component App inherits Window {
                         }
                         if root.encoding-index >= 2 : CheckBox { text: "Use a manual bandwidth target"; checked <=> root.manual-bandwidth; }
                         if root.encoding-index < 2 : CheckBox { text: "Use a manual HEVC bitrate ceiling"; checked <=> root.manual-hevc-bitrate; }
+                        if root.encoding-index < 2 : CheckBox { text: "1440p virtual Mac desktop (experimental)"; checked <=> root.virtual-1440p; }
+                        if root.encoding-index < 2 && root.virtual-1440p : Text { text: "Requests a separate 2560 × 1440 Retina desktop. Applying reconnects and may change what the Mac's physical screen shows."; color: root.muted; font-size: 11px; wrap: word-wrap; }
                         if root.manual-hevc-bitrate && root.encoding-index < 2 : HorizontalLayout {
                             Caption { text: "HEVC bitrate (Mbps)"; }
                             LineEdit { accessible-label: "HEVC bitrate Mbps"; text <=> root.hevc-mbps; input-type: InputType.decimal; }

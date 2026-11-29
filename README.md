@@ -86,9 +86,9 @@ bandwidth ranges. The Mac can choose a fallback or ignore compression hints.
 Choose **30 FPS** for lower decoding load or **60 FPS** for smoother motion.
 HEVC uses **Mac account** login and needs a compatible Apple-silicon Mac
 running macOS 14 or later and UDP access on the VNC port and the next port
-(normally `5900` and `5901`). It shares the physical desktop without changing
-the Mac's resolution or installing a Mac helper. Native CPU decoding is bundled;
-no Windows codec extension is required.
+(normally `5900` and `5901`). The default shares the physical desktop at its current
+resolution. The optional 1440p virtual desktop also uses macOS Screen Sharing.
+Native CPU decoding is bundled; no Windows codec extension is required.
 
 The HEVC presets request different frame-rate ceilings, not fixed bitrates.
 Actual FPS depends on the Mac, network, and Windows decoding capacity. The VNC
@@ -278,6 +278,13 @@ launching; remove it with `Remove-Item Env:MACCANVAS_VIDEO_DECODER` to return to
 automatic selection. `SLINT_BACKEND=winit-software` selects software UI rendering.
 Use `MACCANVAS_VIDEO_DECODER=d3d11` to test the Intel/AMD-first D3D11 path on a
 hybrid system, or `MACCANVAS_VIDEO_DECODER=nvdec` to test NVIDIA NVDEC only.
+
+**1440p virtual Mac desktop (experimental)** reconnects and requests a 2560 × 1440
+Retina desktop using the Mac's built-in High Performance server. A confirmed virtual
+desktop is recorded as `media.hevc.virtual_display.active`. The display command is
+documented in [iShareScreen](https://github.com/renegadelink/iShareScreen/blob/main/docs/apple_vnc_rfc.md#109-dynamic-resolution-in-media-mode)
+and [OpenScreens](https://github.com/burakgon/OpenScreens/blob/main/docs/apple-screen-sharing-notes.md#virtual-displays).
+
 These are explicit diagnostic overrides; unset the variable or use `auto` to
 follow Windows' GPU selection.
 GPU decoding and color conversion use NVDEC or D3D11, followed by a readback for

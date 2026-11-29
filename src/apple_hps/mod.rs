@@ -41,6 +41,14 @@ use rtp::Assembler;
 
 pub const COUNTER_ENCODING: i32 = -26_500;
 
+#[derive(Clone, Copy)]
+enum VirtualDisplay {
+    Physical,
+    Queued,
+    Requested { since: Instant, layout_seen: bool },
+    Active,
+}
+
 pub enum Frame {
     Software(Framebuffer),
     Gpu(Arc<crate::render::gpu::nvdec::Frame>),
@@ -161,6 +169,8 @@ pub struct Client {
     scaled: Extent,
     backing: Extent,
     encoded: Extent,
+    virtual_display: VirtualDisplay,
+    virtual_warning: Option<String>,
     early: VecDeque<Vec<u8>>,
     candidates: Vec<Packet>,
     candidate_bytes: usize,
@@ -220,6 +230,11 @@ impl Client {
             "rfb.protocol.version":"003.889",
         }))?;
         let (mut channel, info) = Channel::bootstrap(stream, &key)?;
+        if settings.virtual_1440p && !channel.virtual_display_supported {
+            return Err(Error::Configuration(
+                "This Mac does not advertise virtual displays. Turn off the 1440p option in Quality to share its physical screen.".into(),
+            ));
+        }
         drop(key);
         scope.critical(
             "media.hevc.control.ready",
@@ -350,6 +365,12 @@ impl Client {
             scaled,
             backing,
             encoded: canvas,
+            virtual_display: if settings.virtual_1440p {
+                VirtualDisplay::Queued
+            } else {
+                VirtualDisplay::Physical
+            },
+            virtual_warning: None,
             early,
             candidates: Vec::new(),
             candidate_bytes: 0,
@@ -466,6 +487,16 @@ impl Client {
                     ));
                 }
                 self.pacer.set_fps(settings.max_fps.min(self.fps_ceiling));
+                Ok(())
+            }
+            _ if matches!(
+                self.virtual_display,
+                VirtualDisplay::Requested {
+                    layout_seen: true,
+                    ..
+                }
+            ) =>
+            {
                 Ok(())
             }
             other => self.channel.input(other, self.scaled, self.backing),
@@ -628,8 +659,44 @@ impl Client {
             .collect()
     }
 
+    pub fn take_virtual_warning(&mut self) -> Option<String> {
+        self.virtual_warning.take()
+    }
+
     pub fn poll(&mut self) -> Result<Option<Frame>> {
         let now = Instant::now();
+        match self.virtual_display {
+            VirtualDisplay::Queued if self.decoded != 0 => {
+                // Start from a live High Performance session before sending the
+                // in-band display command, as the reference client does.
+                self.channel
+                    .send(&control::virtual_display_configuration())?;
+                self.virtual_display = VirtualDisplay::Requested {
+                    since: now,
+                    layout_seen: false,
+                };
+                self.scope.event("media.hevc.virtual_display.requested", Level::Info,
+                    json!({"media.width":control::VIRTUAL_1440P.width,"media.height":control::VIRTUAL_1440P.height}))?;
+            }
+            VirtualDisplay::Requested { since, layout_seen }
+                if now.saturating_duration_since(since) >= Duration::from_secs(8) =>
+            {
+                if layout_seen || self.last_frame.elapsed() > Duration::from_secs(3) {
+                    return Err(Error::Configuration(
+                        "The Mac did not start streaming the 1440p virtual desktop. Turn off the preset in Quality to reconnect to its physical screen.".into(),
+                    ));
+                }
+                self.virtual_display = VirtualDisplay::Physical;
+                let problem = "The Mac kept streaming its physical screen after the 1440p request.";
+                self.scope.event(
+                    "media.hevc.virtual_display.unavailable",
+                    Level::Warn,
+                    json!({"error.message":problem}),
+                )?;
+                self.virtual_warning = Some(problem.into());
+            }
+            _ => (),
+        }
         let stats_interval = if self.decoded == 0 { 3 } else { 60 };
         if self.last_stats.elapsed() >= Duration::from_secs(stats_interval) {
             self.scope.event("media.hevc.status",Level::Info,json!({
@@ -642,12 +709,48 @@ impl Client {
         }
         for notice in self.channel.poll()? {
             match notice {
-                Notice::Canvas(size) => self.encoded = size,
+                Notice::Canvas(size)
+                    if size != control::VIRTUAL_1440P
+                        && matches!(
+                            self.virtual_display,
+                            VirtualDisplay::Requested {
+                                layout_seen: true,
+                                ..
+                            }
+                        ) => {}
+                Notice::Canvas(size) if self.encoded != size => {
+                    self.encoded = size;
+                    self.recovery("Mac video canvas changed")?;
+                }
+                Notice::Canvas(_) => (),
                 Notice::Layout { scaled, backing } => {
                     let changed = self.backing != backing;
+                    let mut virtual_ack = false;
+                    if let VirtualDisplay::Requested { layout_seen, .. } = &mut self.virtual_display
+                        && backing == control::VIRTUAL_1440P
+                        && !*layout_seen
+                    {
+                        *layout_seen = true;
+                        virtual_ack = true;
+                    }
+                    if backing != control::VIRTUAL_1440P
+                        && matches!(
+                            self.virtual_display,
+                            VirtualDisplay::Requested {
+                                layout_seen: true,
+                                ..
+                            }
+                        )
+                    {
+                        continue;
+                    }
                     self.scaled = scaled;
                     self.backing = backing;
-                    if changed {
+                    if virtual_ack {
+                        self.encoded = backing;
+                        self.configuration = self.offers.configuration(self.fps_ceiling == 60)?;
+                    }
+                    if changed || virtual_ack {
                         self.channel.send(&self.configuration)?;
                         self.receiver.reset();
                         self.selected = None;
@@ -825,6 +928,15 @@ impl Client {
                     for frame in frames {
                         let size = frame.size();
                         if size != self.encoded {
+                            if matches!(
+                                self.virtual_display,
+                                VirtualDisplay::Requested {
+                                    layout_seen: true,
+                                    ..
+                                }
+                            ) {
+                                continue;
+                            }
                             return Err(failed(format!(
                                 "decoded picture {}x{} does not match the negotiated {}x{} canvas",
                                 size.width, size.height, self.encoded.width, self.encoded.height
@@ -848,6 +960,16 @@ impl Client {
                             Ordering::Relaxed,
                         );
                         self.pacer.submit(frame);
+                        if size == control::VIRTUAL_1440P
+                            && matches!(self.virtual_display, VirtualDisplay::Requested { .. })
+                        {
+                            self.virtual_display = VirtualDisplay::Active;
+                            self.scope.event(
+                                "media.hevc.virtual_display.active",
+                                Level::Info,
+                                json!({"media.width":size.width,"media.height":size.height}),
+                            )?;
+                        }
                     }
                 }
                 Err(error) => {
