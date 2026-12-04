@@ -14,6 +14,7 @@ pub mod audit;
 pub mod auth;
 pub mod clipboard;
 pub mod credentials;
+pub mod drag_out;
 pub mod error;
 pub mod files;
 pub mod framebuffer;

@@ -3,11 +3,31 @@ import { GlassTheme, GlassPanel, Button, CheckBox } from "glass.slint";
 
 export struct FileRow { name: string, detail: string, directory: bool, regular: bool }
 
+export component HostKeyCheck inherits GlassPanel {
+    in property <string> host;
+    in property <string> port;
+    in property <string> fingerprint;
+    in property <string> key-algorithm;
+    in property <string> key-command;
+    callback approve(bool);
+    radius: 16px;
+    VerticalLayout {
+        padding: 18px; spacing: 15px;
+        Text { text: "Verify this Mac's SSH host key"; color: GlassTheme.ink; font-size: 19px; font-weight: 600; }
+        Text { text: root.key-algorithm + "  -  " + root.host + ":" + root.port; color: GlassTheme.muted; font-size: 12px; }
+        LineEdit { text: root.fingerprint; read-only: true; accessible-label: "SSH SHA-256 fingerprint"; }
+        Text { text: "Compare this fingerprint on the Mac before trusting it. A changed key is always blocked. No saved password is read or sent before the key is accepted."; color: GlassTheme.ink; wrap: word-wrap; font-size: 13px; }
+        Text { text: "On the Mac, run:"; color: GlassTheme.muted; font-size: 12px; }
+        Text { text: root.key-command; color: GlassTheme.ink; wrap: word-wrap; font-size: 12px; }
+        Rectangle { vertical-stretch: 1; background: transparent; }
+        HorizontalLayout {
+            Button { text: "Reject"; clicked => { root.approve(false); } }
+            Button { text: "Trust key & continue"; primary: true; clicked => { root.approve(true); } }
+        }
+    }
+}
+
 export component SshSharingOverlay inherits Rectangle {
-    in property <bool> clipboard-view: false;
-    in-out property <bool> shared;
-    in property <string> mode;
-    in property <bool> vnc-available: true;
     in property <string> host;
     in-out property <string> port: "22";
     in-out property <string> username;
@@ -38,10 +58,6 @@ export component SshSharingOverlay inherits Rectangle {
     callback entry(int);
     callback upload();
     callback cancel();
-    callback copy-text();
-    callback send-text();
-    callback changed();
-    callback paste-text();
     background: GlassTheme.dark ? #00000099 : #00000033;
     TouchArea { clicked => { root.close(); } }
     FocusScope {
@@ -49,8 +65,8 @@ export component SshSharingOverlay inherits Rectangle {
         key-pressed(event) => { if event.text == Key.Escape { root.close(); return accept; } return reject; }
         GlassPanel {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            width: min(root.clipboard-view ? 620px : 840px, parent.width - 40px);
-            height: min(root.clipboard-view ? 650px : 720px, parent.height - 40px);
+            width: min(840px, parent.width - 40px);
+            height: min(720px, parent.height - 40px);
             raised: true; radius: 24px;
             TouchArea { }
             VerticalLayout {
@@ -58,7 +74,7 @@ export component SshSharingOverlay inherits Rectangle {
                 HorizontalLayout {
                     VerticalLayout {
                         spacing: 2px;
-                        Text { text: root.clipboard-view ? "Clipboard" : "Files"; color: GlassTheme.ink; font-size: 22px; font-weight: 700; }
+                        Text { text: "Files"; color: GlassTheme.ink; font-size: 22px; font-weight: 700; }
                         Text { text: root.host + "  -  SSH / SFTP"; color: GlassTheme.muted; font-size: 12px; }
                     }
                     Button { text: "Done"; clicked => { root.close(); } }
@@ -70,37 +86,10 @@ export component SshSharingOverlay inherits Rectangle {
                 sharing-content := VerticalLayout {
                 spacing: 12px; padding: 4px;
                 if root.error != "" : Text { text: root.error; accessible-label: "SSH operation error: " + root.error; color: GlassTheme.dark ? #ff6961 : #c62820; wrap: word-wrap; font-size: 12px; }
-                if root.clipboard-view && !root.key-pending : VerticalLayout {
-                    spacing: 12px;
-                    if root.vnc-available : CheckBox { text: "Share plain-text clipboard over VNC"; checked <=> root.shared; toggled => { root.changed(); } }
-                    Text { text: root.mode; color: GlassTheme.accent; font-size: 12px; wrap: word-wrap; }
-                    if root.vnc-available : Text { text: "Ctrl+V sends Windows text when pasting into your Mac. Incoming Mac text can replace your Windows clipboard while the viewer is active. Clipboard contents are never logged."; color: GlassTheme.muted; wrap: word-wrap; font-size: 13px; }
-                    if root.vnc-available : Button { text: "Paste Windows text"; enabled: root.shared; clicked => { root.paste-text(); } }
-                    if root.vnc-available : Text { text: "VNC clipboard traffic is not encrypted. Use a VPN. Files, images, and rich text are not shared."; color: GlassTheme.muted; wrap: word-wrap; font-size: 12px; }
-                    Text { text: "Encrypted SSH clipboard"; color: GlassTheme.ink; font-size: 16px; font-weight: 600; }
-                    HorizontalLayout {
-                        Button { text: "Copy Mac text"; enabled: root.connected && !root.busy; clicked => { root.copy-text(); } }
-                        Button { text: "Send Windows text"; enabled: root.connected && !root.busy; clicked => { root.send-text(); } }
-                    }
-                    if root.connected : Button { text: "Disconnect SSH"; enabled: !root.busy; clicked => { root.disconnect(); } }
-                    Text { text: "Unicode clipboard uses this SSH account's logged-in Mac desktop. No images, rich text, or clipboard contents are logged."; color: GlassTheme.muted; wrap: word-wrap; font-size: 11px; }
-                }
-                if root.key-pending : GlassPanel {
-                    radius: 16px;
-                    VerticalLayout {
-                        padding: 18px; spacing: 15px;
-                        Text { text: "Verify this Mac's SSH host key"; color: GlassTheme.ink; font-size: 19px; font-weight: 600; }
-                        Text { text: root.key-algorithm + "  -  " + root.host + ":" + root.port; color: GlassTheme.muted; font-size: 12px; }
-                        LineEdit { text: root.fingerprint; read-only: true; accessible-label: "SSH SHA-256 fingerprint"; }
-                        Text { text: "Compare this fingerprint on the Mac before trusting it. A changed key is always blocked. No saved password is read or sent before the key is accepted."; color: GlassTheme.ink; wrap: word-wrap; font-size: 13px; }
-                        Text { text: "On the Mac, run:"; color: GlassTheme.muted; font-size: 12px; }
-                        Text { text: root.key-command; color: GlassTheme.ink; wrap: word-wrap; font-size: 12px; }
-                        Rectangle { vertical-stretch: 1; background: transparent; }
-                        HorizontalLayout {
-                            Button { text: "Reject"; clicked => { root.approve(false); } }
-                            Button { text: "Trust key & continue"; primary: true; clicked => { root.approve(true); } }
-                        }
-                    }
+                if root.key-pending : HostKeyCheck {
+                    host: root.host; port: root.port; fingerprint: root.fingerprint;
+                    key-algorithm: root.key-algorithm; key-command: root.key-command;
+                    approve(accepted) => { root.approve(accepted); }
                 }
                 if !root.connected && !root.key-pending : VerticalLayout {
                     spacing: 14px;
@@ -124,7 +113,7 @@ export component SshSharingOverlay inherits Rectangle {
                     }
                     Rectangle { background: transparent; vertical-stretch: 1; }
                 }
-                if !root.clipboard-view && root.connected && !root.key-pending : VerticalLayout {
+                if root.connected && !root.key-pending : VerticalLayout {
                     spacing: 10px;
                     HorizontalLayout {
                         Button { text: "Up"; enabled: !root.busy && root.directory-ready; clicked => { root.up(); } }

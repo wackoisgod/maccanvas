@@ -43,7 +43,21 @@ try {
     }
     (Find-UpdateControl 'Check for updates').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     $null = Find-UpdateControl 'MacCanvas update notification'
-    Write-Output 'New-version prompt, explicit update confirmation, Later, and reopening the prompt: PASS'
+    (Find-UpdateControl 'What''s new').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $null = Find-UpdateControl 'MacCanvas release notes'
+    $elements = $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+    if (-not @($elements | Where-Object { $_.Current.Name -like '*See what''s new before you install.*' })) {
+        throw 'The release notes text is not exposed to accessibility.'
+    }
+    (Find-UpdateControl 'Later').GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Start-Sleep -Milliseconds 200
+    foreach ($name in 'MacCanvas release notes', 'MacCanvas update notification') {
+        $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $name)
+        if ($null -ne $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)) {
+            throw "Later in the release notes did not close: $name"
+        }
+    }
+    Write-Output 'New-version prompt, release notes, explicit update confirmation, Later, and reopening the prompt: PASS'
 } finally {
     if (-not $process.HasExited) {
         $null = $process.CloseMainWindow()

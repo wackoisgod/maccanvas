@@ -1,9 +1,10 @@
 import { LineEdit, ComboBox, ScrollView, Palette } from "std-widgets.slint";
 import { GlassTheme, GlassPanel, Button, CheckBox, Slider } from "glass.slint";
 import { AboutOverlay } from "about.slint";
-import { ClipboardOverlay } from "clipboard.slint";
+import { ClipboardOverlay, HighPerformanceClipboardOverlay } from "clipboard.slint";
 import { AudioOverlay } from "audio.slint";
 import { FilesOverlay, FileRow } from "files.slint";
+import { ReleaseNotesOverlay } from "release_notes.slint";
 
 export struct Machine { name: string, detail: string, saved: bool }
 export struct TrafficBar { download: float, upload: float }
@@ -90,6 +91,7 @@ export component App inherits Window {
     in property <string> audit-error;
     in-out property <bool> about-open: false;
     in-out property <bool> clipboard-open: false;
+    out property <bool> clipboard-over-ssh: !hevc-active;
     in-out property <bool> clipboard-shared: false;
     in property <string> clipboard-mode: "Standard VNC: Latin-1 compatibility mode.";
     in-out property <bool> files-open: false;
@@ -121,7 +123,7 @@ export component App inherits Window {
     in property <string> files-error;
     in property <string> files-progress-label;
     in property <float> files-progress;
-    out property <bool> modal-open: quality-open || help-open || about-open || clipboard-open || files-open || audio-open || update-installing;
+    out property <bool> modal-open: quality-open || help-open || about-open || clipboard-open || files-open || audio-open || update-installing || update-notes-open;
     out property <bool> canvas-focused: remote-focus.has-focus;
     in property <bool> update-checking: false;
     in property <bool> update-available: false;
@@ -130,6 +132,9 @@ export component App inherits Window {
     in property <bool> update-banner: false;
     in property <string> update-status: "Checking for updates on launch...";
     in property <string> update-version;
+    in property <styled-text> update-notes;
+    in property <string> update-notes-text;
+    in-out property <bool> update-notes-open: false;
     in property <float> update-progress;
     in property <string> status: "Ready to connect";
     in-out property <string> error-text;
@@ -161,6 +166,8 @@ export component App inherits Window {
     in-out property <bool> help-open: false;
     in-out property <bool> confirm-delete: false;
     out property <float> canvas-width: canvas.width / 1px;
+    out property <float> canvas-origin-x: canvas.absolute-position.x / 1px;
+    out property <float> canvas-origin-y: canvas.absolute-position.y / 1px;
     out property <float> canvas-height: canvas.height / 1px;
     in property <image> remote-cursor-image;
     in property <bool> remote-cursor-ready: false;
@@ -271,13 +278,18 @@ export component App inherits Window {
                 Rectangle { horizontal-stretch: 1; background: transparent; }
                 Button { text: "Quality"; icon: @image-url("../assets/tune.svg"); accessible-label: "Stream quality"; clicked => { root.quality-open = true; root.release-input(); } }
                 Button { icon: @image-url("../assets/audio.svg"); accessible-label: "Audio playback"; quiet: root.audio-muted; clicked => { root.audio-open = true; root.release-input(); } }
-                Button {
+                if root.hevc-active : Button {
+                    text: root.clipboard-shared ? "Clipboard: On" : "Clipboard: Off"; icon: @image-url("../assets/clipboard.svg");
+                    enabled: root.connected;
+                    clicked => { root.open-clipboard(); }
+                }
+                if !root.hevc-active : Button {
                     text: "Copy Mac"; icon: @image-url("../assets/clipboard.svg");
                     accessible-label: "Copy Mac text to Windows clipboard";
                     enabled: root.connected && !root.files-busy && !root.files-connecting && !root.files-key-pending;
                     clicked => { root.files-copy-text(); }
                 }
-                Button {
+                if !root.hevc-active : Button {
                     text: "Send Windows"; icon: @image-url("../assets/clipboard.svg");
                     accessible-label: "Send Windows text to Mac clipboard";
                     enabled: root.connected && !root.files-busy && !root.files-connecting && !root.files-key-pending;
@@ -668,13 +680,23 @@ export component App inherits Window {
         open-logs => { root.open-logs(); }
     }
 
-    if root.clipboard-open : ClipboardOverlay {
-        shared <=> root.clipboard-shared; mode: root.clipboard-mode; vnc-available: !root.hevc-active;
+    if root.clipboard-open && !root.clipboard-over-ssh : HighPerformanceClipboardOverlay {
+        shared <=> root.clipboard-shared;
+        ctrl-as-command: root.ctrl-as-command;
+        changed => { root.clipboard-changed(); }
+        close => { root.close-clipboard(); }
+        paste-text => { root.paste-windows-text(); }
+    }
+
+    if root.clipboard-open && root.clipboard-over-ssh : ClipboardOverlay {
+        shared <=> root.clipboard-shared;
+        mode: root.clipboard-mode;
+        ctrl-as-command: root.ctrl-as-command;
         host: root.files-host; port <=> root.files-port; username <=> root.files-username; password <=> root.files-password;
         has-saved: root.files-has-saved; use-saved <=> root.files-use-saved; connected: root.files-connected;
         connecting: root.files-connecting; busy: root.files-busy; key-pending: root.files-key-pending;
         fingerprint: root.files-fingerprint; key-algorithm: root.files-key-algorithm; key-command: root.files-key-command;
-        status: root.files-status; error: root.files-error; progress: root.files-progress; progress-label: root.files-progress-label;
+        status: root.files-status; error: root.files-error;
         changed => { root.clipboard-changed(); }
         close => { root.close-clipboard(); }
         paste-text => { root.paste-windows-text(); }
@@ -719,7 +741,12 @@ export component App inherits Window {
                 color: root.muted; wrap: word-wrap; font-size: 12px;
             }
             HorizontalLayout {
+                spacing: 8px;
                 Button { text: "Later"; clicked => { root.dismiss-update(); } }
+                if root.update-available && root.update-notes-text != "" : Button {
+                    text: "What's new";
+                    clicked => { root.update-notes-open = true; root.release-input(); }
+                }
                 Rectangle { background: transparent; horizontal-stretch: 1; }
                 Button {
                     text: root.update-restart-required ? "Restart needed" : (root.update-available ? "Update & restart" : "Retry");
@@ -728,6 +755,17 @@ export component App inherits Window {
                 }
             }
         }
+    }
+    if root.update-notes-open && root.update-available && !root.update-installing : ReleaseNotesOverlay {
+        version: root.update-version;
+        notes: root.update-notes;
+        notes-text: root.update-notes-text;
+        hint: root.connected || root.connecting ? "Disconnect when you're ready to install and restart. Your saved Macs and logins will stay." : "";
+        can-install: !root.update-checking && !root.connected && !root.connecting && !root.update-restart-required;
+        close => { root.update-notes-open = false; }
+        later => { root.update-notes-open = false; root.dismiss-update(); }
+        install => { root.update-notes-open = false; root.install-update(); }
+        open-release => { root.about-link(2); }
     }
     if root.update-installing : Rectangle {
         background: #00000066;

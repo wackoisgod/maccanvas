@@ -248,8 +248,8 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
         let Some(app) = weak.upgrade() else {
             return;
         };
-        if let Err(error) = prepare_ssh(&app, &mut clipboard.borrow_mut()) {
-            fail(&app, error);
+        if let Err(error) = clipboard.borrow_mut().release() {
+            super::notify(&app, error);
         }
         app.set_files_open(false);
         app.set_clipboard_open(true);
@@ -258,9 +258,14 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
     let clipboard_closing = state.clone();
     app.on_close_clipboard(move || {
         if let Some(app) = weak.upgrade() {
-            clipboard_closing.borrow_mut().files.pending_clipboard = None;
-            if app.get_files_connecting() || app.get_files_key_pending() {
-                clipboard_closing.borrow_mut().files.stop(&app);
+            {
+                let mut state = clipboard_closing.borrow_mut();
+                state.files.pending_clipboard = None;
+                if app.get_clipboard_over_ssh()
+                    && (app.get_files_connecting() || app.get_files_key_pending())
+                {
+                    state.files.stop(&app);
+                }
             }
             app.set_clipboard_open(false);
             if app.get_connected() {
@@ -552,7 +557,7 @@ pub(super) fn tick(app: &App, state: &mut State) -> Result<()> {
                 app.set_files_connecting(false);
                 app.set_files_busy(true);
                 app.set_files_status("SSH host verified. Reading your Mac folder...".into());
-                if app.get_clipboard_open() {
+                if app.get_clipboard_open() && state.files.pending_clipboard.is_some() {
                     app.set_clipboard_open(false);
                     app.invoke_focus_canvas();
                 }

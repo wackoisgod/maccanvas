@@ -16,6 +16,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     auth::Credentials,
+    clipboard::Content,
     error::{Error, Result},
     geometry::Extent,
     input::Command,
@@ -23,7 +24,7 @@ use crate::{
     telemetry::Metered,
 };
 
-use super::{crypto::Records, cursor, offers};
+use super::{crypto::Records, cursor, file_transfer, offers, pasteboard};
 
 const ENCODINGS: [i32; 13] = [
     1010, 1011, 1002, 6, 16, 1104, 1100, -223, 1101, 1105, 1107, 1109, 1110,
@@ -177,6 +178,13 @@ fn viewer_info() -> Vec<u8> {
     mask[3] = 3;
     mask[4] = 0x90;
     mask[10] = 0x40;
+    for message in [
+        file_transfer::UPLOAD_REQUEST,
+        file_transfer::DRAG,
+        file_transfer::COPY,
+    ] {
+        mask[usize::from(message / 8)] |= 0x80 >> (message % 8);
+    }
     data.extend_from_slice(&mask);
     data
 }
@@ -210,6 +218,13 @@ pub(super) struct Channel {
     cursor_cache: cursor::Cache,
     cursor: Option<cursor::Update>,
     pub virtual_display_supported: bool,
+    pasteboard: pasteboard::Incoming,
+    clipboard_enabled: bool,
+    clipboard_requested: Option<Instant>,
+    clipboard: Option<Content>,
+    pub(super) files: file_transfer::Transfer,
+    file_wire: Vec<u8>,
+    file_remaining: usize,
 }
 
 impl Channel {
@@ -227,6 +242,7 @@ impl Channel {
         let name_size = integer(&mut stream)? as usize;
         let name_field = read_bytes(&mut stream, name_size, 1_048_576)?;
         let virtual_display_supported = advertises_display_configuration(&name_field);
+        let file_capabilities = file_transfer::Capabilities::parse(&name_field);
         let name = crate::protocol::desktop_name(&name_field, true)?;
         stream.write_all(&viewer_info())?;
         stream.write_all(&[0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1])?;
@@ -296,6 +312,13 @@ impl Channel {
                 cursor_cache: cursor::Cache::default(),
                 cursor: None,
                 virtual_display_supported,
+                pasteboard: pasteboard::Incoming::default(),
+                clipboard_enabled: false,
+                clipboard_requested: None,
+                clipboard: None,
+                files: file_transfer::Transfer::new(file_capabilities),
+                file_wire: Vec::new(),
+                file_remaining: 0,
             },
             ServerInfo { size, name },
         ))
@@ -303,6 +326,93 @@ impl Channel {
 
     pub fn take_cursor(&mut self) -> Option<cursor::Update> {
         self.cursor.take()
+    }
+
+    pub fn share_clipboard(&mut self, enabled: bool) -> Result<()> {
+        if self.clipboard_enabled == enabled {
+            return Ok(());
+        }
+        self.send(&pasteboard::monitor(enabled))?;
+        self.clipboard_enabled = enabled;
+        self.clipboard_requested = None;
+        if !enabled {
+            self.clipboard = None;
+            self.pasteboard.discard();
+        }
+        Ok(())
+    }
+
+    pub fn request_clipboard(&mut self) -> Result<()> {
+        if self.clipboard_enabled
+            && !self.pasteboard.in_progress()
+            && self
+                .clipboard_requested
+                .is_none_or(|time| time.elapsed() >= Duration::from_secs(2))
+        {
+            self.send(&pasteboard::FETCH)?;
+            self.clipboard_requested = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    pub fn take_clipboard(&mut self) -> Option<Content> {
+        self.clipboard.take()
+    }
+
+    pub fn drop_file(
+        &mut self,
+        path: &std::path::Path,
+        x: u16,
+        y: u16,
+        backing: Extent,
+    ) -> Result<()> {
+        if let Some(offer) = self.files.offer(path) {
+            self.pointer(x, y, 0, backing)?;
+            self.send(&offer)?;
+            self.pointer(x, y, 1, backing)?;
+            self.pointer(x, y, 0, backing)?;
+        }
+        Ok(())
+    }
+
+    pub fn export_drag(
+        &mut self,
+        request: crate::drag_out::ExportRequest,
+        x: u16,
+        y: u16,
+        backing: Extent,
+    ) -> Result<()> {
+        if let Some(packet) = self.files.request_export(request) {
+            self.send(&packet)?;
+        }
+        self.files.pointer(0);
+        self.pointer(x, y, 0, backing)
+    }
+
+    fn receive_file_packet(&mut self, packet: &[u8]) -> Result<()> {
+        for response in self.files.receive(packet) {
+            self.send(&response)?;
+        }
+        Ok(())
+    }
+
+    pub fn send_clipboard(&mut self, content: &Content) -> Result<()> {
+        if !self.clipboard_enabled {
+            return Err(Error::Clipboard(
+                "Text clipboard sharing is disabled".into(),
+            ));
+        }
+        let wire = pasteboard::send_content(content)?;
+        let records = wire.chunks(60_000);
+        if self.output.len() + records.len() > 256 {
+            return Err(Error::Clipboard(
+                "The Mac clipboard send queue is full".into(),
+            ));
+        }
+        for record in records {
+            self.output.push_back(self.cipher.encrypt(record)?);
+        }
+        self.flush()
     }
 
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
@@ -359,6 +469,7 @@ impl Channel {
             return Ok(());
         }
         if let Command::Pointer { x, y, buttons } = command {
+            self.files.pointer(buttons);
             return self.pointer(x, y, buttons, backing);
         }
         let mut data = Zeroizing::new(Vec::new());
@@ -387,6 +498,9 @@ impl Channel {
             }
         }
         self.decode(&mut notices)?;
+        for packet in self.files.tick(self.output.len() < 4) {
+            self.send(&packet)?;
+        }
         Ok(notices)
     }
 
@@ -415,7 +529,42 @@ impl Channel {
         Ok(())
     }
 
-    fn message(&mut self, body: &[u8], notices: &mut Vec<Notice>) -> Result<()> {
+    fn message(&mut self, mut body: &[u8], notices: &mut Vec<Notice>) -> Result<()> {
+        if self.file_remaining != 0 {
+            let count = self.file_remaining.min(body.len());
+            self.file_wire.extend_from_slice(&body[..count]);
+            self.file_remaining -= count;
+            body = &body[count..];
+            if self.file_remaining != 0 {
+                return Ok(());
+            }
+            let packet = std::mem::take(&mut self.file_wire);
+            self.receive_file_packet(&packet)?;
+        }
+        while !self.pasteboard.in_progress()
+            && let Some(length) = file_transfer::packet_size(body)
+        {
+            if let Some((packet, remainder)) = body.split_at_checked(length) {
+                self.receive_file_packet(packet)?;
+                body = remainder;
+            } else {
+                self.file_wire.extend_from_slice(body);
+                self.file_remaining = length - body.len();
+                return Ok(());
+            }
+        }
+        if body.is_empty() {
+            return Ok(());
+        }
+        if self.pasteboard.in_progress() || body.first() == Some(&pasteboard::SEND) {
+            if let Some(content) = self.pasteboard.push(body, self.clipboard_enabled) {
+                self.clipboard = Some(content);
+            }
+            if !self.pasteboard.in_progress() {
+                self.clipboard_requested = None;
+            }
+            return Ok(());
+        }
         let Some(&kind) = body.first() else {
             return Err(failed("empty authenticated control message"));
         };
@@ -497,7 +646,8 @@ impl Channel {
                     }
                 }
             }
-            1 | 2 | 3 | 0x14 | 0x1f => (),
+            0x14 if body.get(6..8) == Some(&[0, 2]) => self.request_clipboard()?,
+            1 | 2 | 3 | 0x14 => (),
             _ => notices.push(Notice::Unsupported(i32::from(kind))),
         }
         Ok(())

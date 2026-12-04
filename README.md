@@ -25,7 +25,7 @@ One portable viewer. No extra DLLs or subscription.
 - **Familiar controls:** mouse, keyboard, Windows-sensitive scrolling, full screen, and optional Ctrl-to-Command shortcuts.
 - **Glass-inspired appearance:** black/charcoal in dark mode, Apple-style whites and grays in light mode, and system-blue controls. Follows Windows appearance preferences.
 - **Easy updates:** checks the official release on launch and prompts before a verified, one-click update and restart.
-- **Clipboard and files:** opt-in VNC text sharing, encrypted Unicode clipboard, and verified SFTP file transfers.
+- **Clipboard and files:** text, links, images, rich text, and file drag and drop in High Performance mode, plus opt-in VNC text sharing and verified SFTP transfers.
 - **Local security audit:** structured JSONL evidence, process ancestry, connection history, and file-transfer receipts.
 
 ## Install
@@ -42,7 +42,8 @@ on launch, including after an in-app update. Use `-NoShortcut` to skip both.
 Prefer portable? Download `MacCanvas-windows-x64.exe`
 from [Releases](https://github.com/false00/maccanvas/releases/latest) and run it.
 
-When a newer version is available, choose **Update & restart** or **Later**.
+When a newer version is available, choose **What's new** to read its release
+notes, then **Update & restart** or **Later**.
 Disconnect first if a Mac session is active. The app verifies the download and
 updates its own executable without changing saved Macs or credentials.
 Its folder must be writable. **Check updates** in the sidebar retries the check;
@@ -167,31 +168,35 @@ The optional converter uses standard LOAS/WAVE pipes, not a linked viewer codec.
 
 ## Clipboard and files
 
-Before SSH is connected, click **Copy Mac** to open the Clipboard authentication
-panel and enable optional VNC plain-text sharing. Ctrl+V sends Windows text
-when pasting into the Mac; incoming Mac text can replace your Windows clipboard.
-Standard VNC supports Latin-1; Unicode requires a negotiated UTF-8 extension.
-HEVC sessions use the encrypted SSH clipboard instead of VNC clipboard sharing.
+In a High Performance session, the clipboard is shared through Apple's encrypted
+Screen Sharing connection by default. Copy and paste with Ctrl+C and Ctrl+V in
+the Mac window as usual. Both directions support Unicode text, URLs, PNG images,
+and RTF in apps that provide or accept those formats. The toolbar shows
+**Clipboard: On** or **Off**; to keep the clipboards separate, open it and clear
+**Share clipboard with Mac**. The choice is remembered for all Macs.
 
-For encrypted Unicode copy/paste, use **Copy Mac** and **Send Windows** (each with
-a clipboard icon) in the main toolbar alongside Quality, Audio, and Files.
+For a standard VNC session, click **Copy Mac** to open the Clipboard panel and
+enable optional VNC text sharing. Standard VNC supports Latin-1. Unicode
+requires a negotiated UTF-8 extension. **Copy Mac** and **Send Windows** in a
+standard VNC session also provide encrypted Unicode text access over SSH.
 The first action opens
 **Clipboard** for SSH authentication; after connecting, the panel closes and
 the requested action runs. Later actions reuse the connection without a dialog.
 **Send Windows** updates the Mac clipboard; use Ctrl+V in the Mac app to paste.
 With **Ctrl shortcuts act as Command** enabled, Ctrl+F, Ctrl+C, and Ctrl+V
 send the corresponding Mac Command shortcuts while the remote desktop is focused.
-Use **Files** for file transfers. Both panels share one SSH
-connection, including the same login and host-key verification. Closing a panel
-keeps the established SSH connection open.
+Use **Files** for SFTP file transfers. The standard VNC clipboard panel and Files
+share a single SSH connection. Closing either panel keeps that connection open.
 
-Enable **Remote Login** in the Mac's Sharing settings. Verify the SSH fingerprint
-before trusting a new Mac. Saved Mac logins require fresh Windows Hello approval.
+For SSH, enable **Remote Login** in the Mac's Sharing settings and verify the SSH
+fingerprint before trusting a new Mac. Saved Mac logins require fresh Windows Hello approval.
 
 Send or receive single files without overwriting existing files. Uploads are
 SHA-256 checked by reading them back before the final file is created.
-Folders, images/rich-text clipboard formats, and Apple's proprietary drag-and-drop
-transfer are not supported. [Setup and compatibility](docs/sharing.md).
+In High Performance mode, drag a file from Explorer onto the Mac desktop or
+an open Finder folder in MacCanvas. To download, drag a file from Finder out
+of MacCanvas and drop it into a Windows Explorer folder.
+[Setup and compatibility](docs/sharing.md).
 
 ## Saved-login privacy
 

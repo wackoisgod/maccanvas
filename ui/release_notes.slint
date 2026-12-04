@@ -1,0 +1,63 @@
+import { ScrollView } from "std-widgets.slint";
+import { GlassPanel, GlassTheme, Button } from "glass.slint";
+
+export component ReleaseNotesOverlay inherits Rectangle {
+    in property <string> version;
+    in property <styled-text> notes;
+    in property <string> notes-text;
+    in property <string> hint;
+    in property <bool> can-install;
+    callback close();
+    callback later();
+    callback install();
+    callback open-release();
+    background: GlassTheme.dark ? #00000099 : #00000033;
+    TouchArea { clicked => { root.close(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => { if event.text == Key.Escape { root.close(); return accept; } return reject; }
+        GlassPanel {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(600px, parent.width - 48px);
+            height: min(560px, parent.height - 48px);
+            radius: 22px;
+            raised: true;
+            accessible-role: groupbox;
+            accessible-label: "MacCanvas release notes";
+            TouchArea { }
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "What's new in MacCanvas " + root.version; color: GlassTheme.ink; font-size: 21px; font-weight: 700; vertical-alignment: center; wrap: word-wrap; }
+                    Button { text: "View on GitHub"; quiet: true; clicked => { root.open-release(); } }
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: max(0px, self.visible-width - 16px);
+                    content-height: body.preferred-height;
+                    // A single non-repeated text element reports its wrapped height.
+                    body := VerticalLayout {
+                        StyledText {
+                            text: root.notes;
+                            default-color: GlassTheme.ink;
+                            default-font-size: 13px;
+                            accessible-role: text;
+                            accessible-label: root.notes-text;
+                        }
+                    }
+                }
+                if root.hint != "" : Text { text: root.hint; color: GlassTheme.muted; wrap: word-wrap; font-size: 12px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { text: "Later"; clicked => { root.later(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Update & restart"; primary: true; enabled: root.can-install; clicked => { root.install(); } }
+                }
+            }
+        }
+    }
+}

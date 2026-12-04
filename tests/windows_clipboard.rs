@@ -1,4 +1,4 @@
-use maccanvas::clipboard::native;
+use maccanvas::clipboard::{Content, native};
 use windows::{
     Win32::{
         System::{
@@ -16,6 +16,7 @@ use windows::{
     },
     core::{HSTRING, w},
 };
+use zeroize::Zeroizing;
 
 #[test]
 #[ignore = "Requires permission to create a private window station; CI runs this explicitly without touching an interactive user's clipboard"]
@@ -72,6 +73,19 @@ fn native_unicode_and_echo_prevention_use_a_private_station_not_the_users_clipbo
             assert_eq!(&*text, "new Windows text");
             watcher.sent(sequence);
             assert!(watcher.paste(owner).unwrap().is_none());
+            let png = include_bytes!("data/clipboard.png");
+            let rtf = b"{\\rtf1\\ansi \\b format test\\b0 }";
+            let content = Content {
+                text: Some(Zeroizing::new("format test".into())),
+                png: Some(Zeroizing::new(png.to_vec())),
+                rtf: Some(Zeroizing::new(rtf.to_vec())),
+            };
+            watcher.receive_content(owner, &content).unwrap();
+            let (_, snapshot) = native::read_content(owner).unwrap().unwrap();
+            assert_eq!(&*snapshot.text.unwrap(), "format test");
+            assert_eq!(&*snapshot.png.unwrap(), png);
+            assert_eq!(&*snapshot.rtf.unwrap(), rtf);
+            assert!(watcher.changed_content(owner, false).unwrap().is_none());
             native::write(owner, "").unwrap();
             assert!(native::read(owner).unwrap().unwrap().is_empty());
             assert!(native::write(owner, "bad\0text").is_err());
