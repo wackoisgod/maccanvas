@@ -42,7 +42,8 @@ on launch, including after an in-app update. Use `-NoShortcut` to skip both.
 Prefer portable? Download `MacCanvas-windows-x64.exe`
 from [Releases](https://github.com/false00/maccanvas/releases/latest) and run it.
 
-When a newer version is available, choose **Update & restart** or **Later**.
+When a newer version is available, choose **What's new** to read its release
+notes, then **Update & restart** or **Later**.
 Disconnect first if a Mac session is active. The app verifies the download and
 updates its own executable without changing saved Macs or credentials.
 Its folder must be writable. **Check updates** in the sidebar retries the check;
@@ -167,12 +168,12 @@ The optional converter uses standard LOAS/WAVE pipes, not a linked viewer codec.
 
 ## Clipboard and files
 
-In a High Performance session, open **Clipboard** and enable **Share text,
-images, and RTF** to share through Apple's encrypted Screen Sharing connection.
-Copy in the Mac window as usual. Press Ctrl+V in the Mac window to paste from
-Windows. Both directions support Unicode text, URLs, PNG images, and RTF in apps
-that provide or accept those formats. The panel also offers explicit copy and
-paste actions.
+In a High Performance session, the clipboard is shared through Apple's encrypted
+Screen Sharing connection by default. Copy and paste with Ctrl+C and Ctrl+V in
+the Mac window as usual. Both directions support Unicode text, URLs, PNG images,
+and RTF in apps that provide or accept those formats. The toolbar shows
+**Clipboard: On** or **Off**; to keep the clipboards separate, open it and clear
+**Share clipboard with Mac**. The choice is remembered for all Macs.
 
 For a standard VNC session, click **Copy Mac** to open the Clipboard panel and
 enable optional VNC text sharing. Standard VNC supports Latin-1. Unicode
@@ -194,8 +195,7 @@ Send or receive single files without overwriting existing files. Uploads are
 SHA-256 checked by reading them back before the final file is created.
 In High Performance mode, drag a file from Explorer onto the Mac desktop or
 an open Finder folder in MacCanvas. To download, drag a file from Finder out
-of MacCanvas and drop it into a Windows Explorer folder, or use
-**Drop to Windows Downloads** in the viewer.
+of MacCanvas and drop it into a Windows Explorer folder.
 [Setup and compatibility](docs/sharing.md).
 
 ## Saved-login privacy

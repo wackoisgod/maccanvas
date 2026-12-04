@@ -618,45 +618,6 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_fil
         std::fs::write(&upload, DROP_FILE).unwrap();
         session.drop_file(upload, 32, 24).unwrap();
         wait_for_file_status(&receiver, "File sent to the Mac.");
-        let download = directory.path().join("Downloads");
-        std::fs::create_dir(&download).unwrap();
-        std::fs::write(download.join("Mac.txt"), "existing").unwrap();
-        session
-            .send(Command::Pointer {
-                x: 32,
-                y: 24,
-                buttons: 1,
-            })
-            .unwrap();
-        let drag_deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if matches!(
-                receiver
-                    .recv_timeout(drag_deadline.saturating_duration_since(Instant::now()))
-                    .unwrap()
-                    .1,
-                Event::RemoteFileDrag(Some(_))
-            ) {
-                break;
-            }
-        }
-        session.request_file(download.clone()).unwrap();
-        session
-            .send(Command::Pointer {
-                x: 32,
-                y: 24,
-                buttons: 0,
-            })
-            .unwrap();
-        wait_for_file_status(&receiver, "Saved Mac (1).txt in Windows Downloads.");
-        assert_eq!(
-            std::fs::read(download.join("Mac (1).txt")).unwrap(),
-            FETCH_FILE
-        );
-        assert_eq!(
-            std::fs::read(download.join("Mac.txt")).unwrap(),
-            b"existing"
-        );
         session
             .send(Command::Pointer {
                 x: 32,
@@ -683,7 +644,6 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_fil
         let staged = file.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(std::fs::read(staged.path()).unwrap(), FETCH_FILE);
         wait_for_file_status(&receiver, "File ready for Explorer.");
-        assert_eq!(std::fs::read_dir(download).unwrap().count(), 2);
     }
     let audio_deadline = Instant::now() + Duration::from_secs(5);
     while !std::fs::read_to_string(audit.audit().path())
@@ -742,6 +702,21 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_fil
     assert!(!log.contains("Styled clipboard fixture"));
     assert!(log.contains("media.audio.codec.process.closed"));
     assert!(!log.contains("FixtureOnly"));
+    if test_files {
+        use sha2::{Digest, Sha256};
+        let receipts: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["event_name"] == "file.transfer.completed")
+            .map(|record| record["attributes"]["file.hash.sha256"].to_string())
+            .collect();
+        assert_eq!(
+            receipts,
+            [DROP_FILE, FETCH_FILE].map(|contents| format!("\"{:x}\"", Sha256::digest(contents)))
+        );
+        assert!(log.contains("file.transfer.requested"));
+        assert!(log.contains("file.temporary.created"));
+    }
     crate::audit::verify(&[audit.audit().path()]).unwrap();
 }
 
@@ -830,18 +805,6 @@ fn exchange_files(socket: &mut std::net::TcpStream, cipher: &mut Records) {
     socket
         .write_all(&cipher.encrypt(&announcement).unwrap())
         .unwrap();
-    let request = message(socket, cipher, 0x0e);
-    assert_eq!(request.len(), 8);
-    assert_eq!(read_record(socket, cipher)[0], 0x10);
-    let offer = super::file_transfer::drag_offer(42, "Mac.txt").unwrap();
-    for bytes in [&offer[..23], &offer[23..]] {
-        socket.write_all(&cipher.encrypt(bytes).unwrap()).unwrap();
-    }
-    reply_to_download(socket, cipher);
-    message(socket, cipher, 0x10);
-    socket
-        .write_all(&cipher.encrypt(&announcement).unwrap())
-        .unwrap();
     assert_eq!(message(socket, cipher, 0x0e).len(), 8);
     let released = message(socket, cipher, 0x10);
     let mut block: [u8; 16] = released[2..].try_into().unwrap();
@@ -851,33 +814,32 @@ fn exchange_files(socket: &mut std::net::TcpStream, cipher: &mut Records) {
     socket
         .write_all(&cipher.encrypt(&unrelated_offer).unwrap())
         .unwrap();
-    socket.write_all(&cipher.encrypt(&offer).unwrap()).unwrap();
-    reply_to_download(socket, cipher);
-
-    fn reply_to_download(socket: &mut std::net::TcpStream, cipher: &mut Records) {
-        let download = message(socket, cipher, 0x22);
-        assert_eq!(&download[8..10], &[0, 1]);
-        assert_eq!(&download[24..], b"/tmp/Mac.txt\0");
-        let id = &download[10..14];
-        let mut item = vec![0; 104];
-        item[0] = 1;
-        item[42..50].copy_from_slice(&(FETCH_FILE.len() as u64).to_be_bytes());
-        item[100..102].copy_from_slice(&7_u16.to_be_bytes());
-        item.extend_from_slice(b"Mac.txt\0");
-        let mut response = file_packet(0x65, id, &item);
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(FETCH_FILE).unwrap();
-        let compressed = encoder.finish().unwrap();
-        let mut contents = vec![0; 2];
-        contents.extend_from_slice(&(FETCH_FILE.len() as u32).to_be_bytes());
-        contents.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
-        contents.extend_from_slice(&compressed);
-        response.extend(file_packet(0x67, id, &contents));
-        response.extend(file_packet(0x68, id, &[0; 4]));
-        socket
-            .write_all(&cipher.encrypt(&response).unwrap())
-            .unwrap();
+    let offer = super::file_transfer::drag_offer(42, "Mac.txt").unwrap();
+    for bytes in [&offer[..23], &offer[23..]] {
+        socket.write_all(&cipher.encrypt(bytes).unwrap()).unwrap();
     }
+    let download = message(socket, cipher, 0x22);
+    assert_eq!(&download[8..10], &[0, 1]);
+    assert_eq!(&download[24..], b"/tmp/Mac.txt\0");
+    let id = &download[10..14];
+    let mut item = vec![0; 104];
+    item[0] = 1;
+    item[42..50].copy_from_slice(&(FETCH_FILE.len() as u64).to_be_bytes());
+    item[100..102].copy_from_slice(&7_u16.to_be_bytes());
+    item.extend_from_slice(b"Mac.txt\0");
+    let mut response = file_packet(0x65, id, &item);
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(FETCH_FILE).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let mut contents = vec![0; 2];
+    contents.extend_from_slice(&(FETCH_FILE.len() as u32).to_be_bytes());
+    contents.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+    contents.extend_from_slice(&compressed);
+    response.extend(file_packet(0x67, id, &contents));
+    response.extend(file_packet(0x68, id, &[0; 4]));
+    socket
+        .write_all(&cipher.encrypt(&response).unwrap())
+        .unwrap();
 }
 
 #[test]

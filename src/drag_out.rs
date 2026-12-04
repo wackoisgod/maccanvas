@@ -22,9 +22,8 @@ use windows::{
         System::{
             Com::{
                 DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IBindCtx, IDataObject,
-                IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl, IStream,
-                IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC, STGM_READ, STGM_SHARE_DENY_NONE,
-                STGMEDIUM, STGMEDIUM_0, STREAM_SEEK, TYMED_HGLOBAL, TYMED_ISTREAM,
+                IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, IStream, STGM_READ,
+                STGM_SHARE_DENY_NONE, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL, TYMED_ISTREAM,
             },
             DataExchange::RegisterClipboardFormatW,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
@@ -182,7 +181,7 @@ struct VirtualFile {
     descriptor: u16,
     contents: u16,
     receiver: Mutex<Receiver<NamedTempFile>>,
-    file: OnceLock<std::result::Result<Arc<NamedTempFile>, HRESULT>>,
+    file: OnceLock<std::result::Result<NamedTempFile, HRESULT>>,
     dropped: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     requested: Arc<AtomicBool>,
@@ -303,13 +302,14 @@ impl VirtualFile {
                     .lock()
                     .map_err(|_| STG_E_READFAULT)?
                     .recv()
-                    .map(Arc::new)
                     .map_err(|_| STG_E_READFAULT)
             })
             .as_ref()
             .map_err(|code| Error::from_hresult(*code))?;
-        // SAFETY: Windows opens a read-only stream from a live temporary file.
-        let inner = unsafe {
+        // The data object keeps the path openable for repeated GetData calls.
+        // Windows keeps opened streams readable until their handles close.
+        // SAFETY: the path belongs to a live temporary file and the stream is read-only.
+        unsafe {
             SHCreateStreamOnFileEx(
                 &HSTRING::from(file.path().as_os_str()),
                 STGM_READ.0 | STGM_SHARE_DENY_NONE.0,
@@ -317,12 +317,7 @@ impl VirtualFile {
                 false,
                 None::<&IStream>,
             )
-        }?;
-        Ok(TemporaryStream {
-            inner,
-            file: file.clone(),
         }
-        .into())
     }
 }
 
@@ -416,89 +411,6 @@ impl IDataObjectAsyncCapability_Impl for VirtualFile_Impl {
     }
 }
 
-// Keep the temporary file alive even if Explorer retains a stream after it
-// releases the data object. The delegated Shell stream owns all file I/O.
-#[implement(IStream)]
-struct TemporaryStream {
-    inner: IStream,
-    file: Arc<NamedTempFile>,
-}
-
-impl ISequentialStream_Impl for TemporaryStream_Impl {
-    fn Read(&self, data: *mut c_void, size: u32, read: *mut u32) -> HRESULT {
-        unsafe {
-            self.inner
-                .Read(data, size, Some(read).filter(|p| !p.is_null()))
-        }
-    }
-
-    fn Write(&self, data: *const c_void, size: u32, written: *mut u32) -> HRESULT {
-        unsafe {
-            self.inner
-                .Write(data, size, Some(written).filter(|p| !p.is_null()))
-        }
-    }
-}
-
-impl IStream_Impl for TemporaryStream_Impl {
-    fn Seek(&self, offset: i64, origin: STREAM_SEEK, position: *mut u64) -> Result<()> {
-        unsafe {
-            self.inner
-                .Seek(offset, origin, Some(position).filter(|p| !p.is_null()))
-        }
-    }
-
-    fn SetSize(&self, size: u64) -> Result<()> {
-        unsafe { self.inner.SetSize(size) }
-    }
-
-    fn CopyTo(
-        &self,
-        sink: Ref<IStream>,
-        size: u64,
-        read: *mut u64,
-        written: *mut u64,
-    ) -> Result<()> {
-        unsafe {
-            self.inner.CopyTo(
-                sink.ok()?,
-                size,
-                Some(read).filter(|p| !p.is_null()),
-                Some(written).filter(|p| !p.is_null()),
-            )
-        }
-    }
-
-    fn Commit(&self, flags: &STGC) -> Result<()> {
-        unsafe { self.inner.Commit(*flags) }
-    }
-
-    fn Revert(&self) -> Result<()> {
-        unsafe { self.inner.Revert() }
-    }
-
-    fn LockRegion(&self, offset: u64, size: u64, kind: &LOCKTYPE) -> Result<()> {
-        unsafe { self.inner.LockRegion(offset, size, *kind) }
-    }
-
-    fn UnlockRegion(&self, offset: u64, size: u64, kind: u32) -> Result<()> {
-        unsafe { self.inner.UnlockRegion(offset, size, kind) }
-    }
-
-    fn Stat(&self, stat: *mut STATSTG, flags: &STATFLAG) -> Result<()> {
-        unsafe { self.inner.Stat(stat, *flags) }
-    }
-
-    fn Clone(&self) -> Result<IStream> {
-        let inner = unsafe { self.inner.Clone() }?;
-        Ok(TemporaryStream {
-            inner,
-            file: self.file.clone(),
-        }
-        .into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,7 +418,7 @@ mod tests {
     use windows::Win32::System::Ole::ReleaseStgMedium;
 
     #[test]
-    fn explorer_gets_the_unicode_name_and_a_stream_that_owns_the_temporary_file() {
+    fn explorer_gets_the_unicode_name_and_independent_streams_that_outlive_the_drag() {
         unsafe { OleInitialize(None) }.unwrap();
         let _ole = Ole;
         let name = "Résumé 東京.txt";
@@ -542,32 +454,41 @@ mod tests {
         file.write_all(b"test file from Finder").unwrap();
         let path = file.path().to_owned();
         request.complete(file);
-        let stream = unsafe {
-            assert_eq!(
-                drag.source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)),
-                DRAGDROP_S_DROP
-            );
+        assert_eq!(
+            unsafe { drag.source.QueryContinueDrag(false, MODIFIERKEYS_FLAGS(0)) },
+            DRAGDROP_S_DROP
+        );
+        let open_stream = || unsafe {
             let mut medium = drag.data.GetData(&content).unwrap();
             let stream = medium.u.pstm.as_ref().unwrap().clone();
             ReleaseStgMedium(&mut medium);
             stream
         };
+        let first = open_stream();
+        let second = open_stream();
         assert!(requested.load(Ordering::Acquire));
         drop(drag);
-        assert!(path.exists());
-        let mut data = [0u8; 21];
-        let mut bytes = 0;
-        unsafe {
-            stream.Read(
-                data.as_mut_ptr().cast(),
-                data.len() as u32,
-                Some(&mut bytes),
-            )
-        }
-        .ok()
-        .unwrap();
-        assert_eq!(&data[..bytes as usize], b"test file from Finder");
-        drop(stream);
+
+        let read_contents = |stream: &IStream, expected: &[u8]| {
+            let mut data = vec![0_u8; expected.len()];
+            let mut bytes = 0;
+            unsafe {
+                stream.Read(
+                    data.as_mut_ptr().cast(),
+                    data.len() as u32,
+                    Some(&mut bytes),
+                )
+            }
+            .ok()
+            .unwrap();
+            assert_eq!(bytes as usize, expected.len());
+            assert_eq!(data, expected);
+        };
+        read_contents(&first, b"test");
+        read_contents(&second, b"test");
+        drop(first);
+        read_contents(&second, b" file from Finder");
+        drop(second);
         assert!(!path.exists());
     }
 

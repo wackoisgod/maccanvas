@@ -533,7 +533,6 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     };
     app.set_connected(false);
     app.set_hevc_active(false);
-    app.set_remote_file_drag(false);
     app.set_clipboard_shared(state.borrow().settings.clipboard_for(false));
     app.set_connecting(false);
     app.set_clipboard_open(false);
@@ -1049,7 +1048,6 @@ fn begin_explorer_drag(app: &App, state: &mut State) -> Result<Option<NativeDrag
         .export_drag(request, x, y)?;
     state.pending_pointer = None;
     state.buttons = 0;
-    app.set_remote_file_drag(false);
     Ok(Some(drag))
 }
 
@@ -1132,6 +1130,12 @@ fn tick_audio(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     Ok(())
 }
 
+fn release_notes(release: &updates::Release) -> slint::StyledText {
+    slint::StyledText::from_markdown(&updates::notes_markdown(&release.notes)).unwrap_or_else(
+        |_| slint::StyledText::from_plain_text(&updates::notes_text(&release.notes)),
+    )
+}
+
 fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     loop {
         let event = state.borrow().updater.event()?;
@@ -1145,6 +1149,8 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
                     Ok(Some(release)) => {
                         app.set_update_available(true);
                         app.set_update_version(release.version.to_string().into());
+                        app.set_update_notes(release_notes(&release));
+                        app.set_update_notes_text(updates::notes_text(&release.notes).into());
                         app.set_update_status("A new version is available. The download will be verified before installation. Saved Macs and logins stay.".into());
                         app.set_update_banner(true);
                         state.updater.release = Some(release);
@@ -1152,6 +1158,9 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
                     Ok(None) => {
                         state.updater.release = None;
                         app.set_update_available(false);
+                        app.set_update_notes(slint::StyledText::default());
+                        app.set_update_notes_text("".into());
+                        app.set_update_notes_open(false);
                         app.set_update_banner(false);
                         app.set_update_status(
                             format!("You're up to date ({}).", maccanvas::VERSION).into(),
@@ -1654,27 +1663,6 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
-    let copy_state = state.clone();
-    app.on_copy_host_text(move || {
-        let Some(app) = weak.upgrade() else {
-            return;
-        };
-        let mut state = copy_state.borrow_mut();
-        let result = state
-            .session
-            .as_ref()
-            .ok_or_else(|| Error::Clipboard("Connect to your Mac first".into()))
-            .and_then(Session::request_clipboard);
-        if let Err(error) = result {
-            notify(&app, error);
-            return;
-        }
-        state.clipboard_copy_until =
-            Some((Instant::now() + Duration::from_secs(2), native::sequence()));
-        app.set_clipboard_open(false);
-        app.invoke_focus_canvas();
-    });
-    let weak = app.as_weak();
     let paste_state = state.clone();
     app.on_paste_windows_text(move || {
         if let Some(app) = weak.upgrade() {
@@ -1900,11 +1888,10 @@ pub fn run(
     let weak = app.as_weak();
     let release_state = state.clone();
     app.on_release_input(move || {
-        if let Some(app) = weak.upgrade() {
-            app.set_remote_file_drag(false);
-            if let Err(error) = release_state.borrow_mut().release() {
-                notify(&app, error);
-            }
+        if let Some(app) = weak.upgrade()
+            && let Err(error) = release_state.borrow_mut().release()
+        {
+            notify(&app, error);
         }
     });
     let weak = app.as_weak();
@@ -1928,7 +1915,6 @@ pub fn run(
                 return Ok(());
             };
             if event.kind == PointerEventKind::Cancel {
-                app.set_remote_file_drag(false);
                 return state.release();
             }
             let button = match event.button {
@@ -1937,33 +1923,17 @@ pub fn run(
                 PointerEventButton::Right => 4,
                 _ => 0,
             };
-            let on_download_target = app.get_remote_file_drag()
-                && x >= app.get_file_drop_left()
-                && y >= app.get_file_drop_top()
-                && x < app.get_file_drop_left() + app.get_file_drop_width()
-                && y < app.get_file_drop_top() + app.get_file_drop_height();
             if let Some((x, y)) = viewport.to_remote(x, y, state.buttons != 0) {
                 if event.kind == PointerEventKind::Move {
                     state.pending_pointer = Some((x, y));
                 } else if button != 0 {
                     state.flush_pointer()?;
-                    let mut download = Ok(());
                     if event.kind == PointerEventKind::Down {
                         state.buttons |= button;
                     }
                     if event.kind == PointerEventKind::Up {
                         if button == 1 {
-                            app.set_remote_file_drag(false);
                             state.remote_drag_name = None;
-                            if on_download_target && let Some(session) = state.session.as_ref() {
-                                download = dirs::download_dir()
-                                    .ok_or_else(|| {
-                                        Error::Configuration(
-                                            "Windows Downloads is unavailable.".into(),
-                                        )
-                                    })
-                                    .and_then(|directory| session.request_file(directory));
-                            }
                         }
                         state.buttons &= !button;
                     }
@@ -1973,7 +1943,6 @@ pub fn run(
                         y,
                         buttons: state.buttons,
                     })?;
-                    download?;
                 }
             }
             Ok(())
@@ -2258,7 +2227,6 @@ pub fn run(
                     Event::RemoteFileDrag(name) => {
                         let mut state = timer_state.borrow_mut();
                         state.remote_drag_name = name.filter(|_| state.buttons & 1 != 0);
-                        app.set_remote_file_drag(state.remote_drag_name.is_some());
                     }
                     Event::Cursor { update, point_scale } => {
                         app.set_remote_cursor_scale(point_scale);

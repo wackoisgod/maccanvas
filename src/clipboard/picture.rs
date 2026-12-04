@@ -93,6 +93,60 @@ fn encode_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Zeroizing<Vec<u8>
     (output.len() <= MAX_PNG).then_some(output)
 }
 
+/// WIC is a native parser, so it only receives the baseline layout Mac
+/// pasteboards use: a first image within the pixel limits that is uncompressed
+/// or LZW, Deflate, or PackBits compressed.
+fn supported_tiff(bytes: &[u8]) -> bool {
+    let big_endian = match bytes.get(..4) {
+        Some(b"II\x2a\0") => false,
+        Some(b"MM\0\x2a") => true,
+        _ => return false,
+    };
+    let short = |offset: usize| -> Option<u16> {
+        let field: [u8; 2] = bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+        Some(if big_endian {
+            u16::from_be_bytes(field)
+        } else {
+            u16::from_le_bytes(field)
+        })
+    };
+    let long = |offset: usize| -> Option<u32> {
+        let field: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+        Some(if big_endian {
+            u32::from_be_bytes(field)
+        } else {
+            u32::from_le_bytes(field)
+        })
+    };
+    let Some(directory) = long(4).map(|offset| offset as usize) else {
+        return false;
+    };
+    let Some(entries) = short(directory) else {
+        return false;
+    };
+    let (mut width, mut height, mut compression) = (None, None, Some(1));
+    for index in 0..usize::from(entries) {
+        let entry = directory + 2 + index * 12;
+        // A single SHORT or LONG is stored inline after the type and count.
+        let value = match (short(entry + 2), long(entry + 4)) {
+            (Some(3), Some(1)) => short(entry + 8).map(u32::from),
+            (Some(4), Some(1)) => long(entry + 8),
+            _ => None,
+        };
+        match short(entry) {
+            Some(256) => width = value,
+            Some(257) => height = value,
+            Some(259) => compression = value,
+            Some(_) => (),
+            None => return false,
+        }
+    }
+    matches!(compression, Some(1 | 5 | 8 | 32_773 | 32_946))
+        && width
+            .zip(height)
+            .is_some_and(|(width, height)| pixels(width, height).is_some())
+}
+
 pub(crate) fn tiff_to_png(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     struct ComApartment;
     impl Drop for ComApartment {
@@ -102,6 +156,9 @@ pub(crate) fn tiff_to_png(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         }
     }
 
+    if !supported_tiff(bytes) {
+        return None;
+    }
     // SAFETY: all interfaces are confined to this call and are released before
     // the apartment. The stream owns a copy of the input and the WIC buffer is
     // sized for the validated dimensions and RGBA format.
@@ -189,39 +246,86 @@ pub(super) fn png_to_dib(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn windows_tiff_fallback_preserves_pixels_and_alpha() {
+    const PIXEL: [u8; 4] = [17, 93, 210, 131];
+
+    fn rgba_tiff(big_endian: bool, compression: u16, width: u32) -> Vec<u8> {
+        let short = |value: u16| {
+            if big_endian {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            }
+        };
+        let long = |value: u32| {
+            if big_endian {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            }
+        };
         let ifd_entry_count = 11_u16;
         let bits_offset = 8 + 2 + 12 * u32::from(ifd_entry_count) + 4;
-        let pixel = [17, 93, 210, 131];
-        let mut tiff = b"II\x2a\0\x08\0\0\0".to_vec();
-        tiff.extend_from_slice(&ifd_entry_count.to_le_bytes());
+        let mut tiff = if big_endian {
+            b"MM\0\x2a".to_vec()
+        } else {
+            b"II\x2a\0".to_vec()
+        };
+        tiff.extend_from_slice(&long(8));
+        tiff.extend_from_slice(&short(ifd_entry_count));
         for (tag, kind, count, value) in [
-            (256_u16, 4_u16, 1_u32, 1_u32), // ImageWidth
-            (257, 4, 1, 1),                 // ImageLength
-            (258, 3, 4, bits_offset),       // BitsPerSample
-            (259, 3, 1, 1),                 // Compression: none
-            (262, 3, 1, 2),                 // PhotometricInterpretation: RGB
-            (273, 4, 1, bits_offset + 8),   // StripOffsets
-            (277, 3, 1, 4),                 // SamplesPerPixel
-            (278, 4, 1, 1),                 // RowsPerStrip
-            (279, 4, 1, 4),                 // StripByteCounts
-            (284, 3, 1, 1),                 // PlanarConfiguration: chunky
-            (338, 3, 1, 2),                 // ExtraSamples: unassociated alpha
+            (256_u16, 4_u16, 1_u32, width),      // ImageWidth
+            (257, 4, 1, 1),                      // ImageLength
+            (258, 3, 4, bits_offset),            // BitsPerSample
+            (259, 3, 1, u32::from(compression)), // Compression
+            (262, 3, 1, 2),                      // PhotometricInterpretation: RGB
+            (273, 4, 1, bits_offset + 8),        // StripOffsets
+            (277, 3, 1, 4),                      // SamplesPerPixel
+            (278, 4, 1, 1),                      // RowsPerStrip
+            (279, 4, 1, 4),                      // StripByteCounts
+            (284, 3, 1, 1),                      // PlanarConfiguration: chunky
+            (338, 3, 1, 2),                      // ExtraSamples: unassociated alpha
         ] {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&kind.to_le_bytes());
-            tiff.extend_from_slice(&count.to_le_bytes());
-            tiff.extend_from_slice(&value.to_le_bytes());
+            tiff.extend_from_slice(&short(tag));
+            tiff.extend_from_slice(&short(kind));
+            tiff.extend_from_slice(&long(count));
+            if kind == 3 && count == 1 {
+                // A single SHORT is left-justified in the value field.
+                tiff.extend_from_slice(&short(value as u16));
+                tiff.extend_from_slice(&[0; 2]);
+            } else {
+                tiff.extend_from_slice(&long(value));
+            }
         }
         tiff.extend_from_slice(&[0; 4]); // No second IFD.
-        tiff.extend_from_slice(&[8, 0, 8, 0, 8, 0, 8, 0]);
-        tiff.extend_from_slice(&pixel);
+        for _ in 0..4 {
+            tiff.extend_from_slice(&short(8));
+        }
+        tiff.extend_from_slice(&PIXEL);
+        tiff
+    }
 
-        let png = tiff_to_png(&tiff).unwrap();
-        let image = decode(&png, ImageFormat::Png).unwrap().into_rgba8();
-        assert_eq!(image.dimensions(), (1, 1));
-        assert_eq!(image.into_raw(), pixel);
+    #[test]
+    fn windows_tiff_fallback_preserves_pixels_and_alpha() {
+        for big_endian in [false, true] {
+            let png = tiff_to_png(&rgba_tiff(big_endian, 1, 1)).unwrap();
+            let image = decode(&png, ImageFormat::Png).unwrap().into_rgba8();
+            assert_eq!(image.dimensions(), (1, 1));
+            assert_eq!(image.into_raw(), PIXEL);
+        }
+    }
+
+    #[test]
+    fn only_pasteboard_tiff_layouts_reach_the_native_decoder() {
+        assert!(supported_tiff(&rgba_tiff(true, 5, 1)));
+        for tiff in [
+            rgba_tiff(false, 7, 1),            // JPEG
+            rgba_tiff(true, 4, 1),             // CCITT Group 4
+            rgba_tiff(false, 1, MAX_SIDE + 1), // Too wide
+            b"MM\0\x2a\0\0\0\x08".to_vec(),    // Missing directory
+            b"GIF89a".to_vec(),
+        ] {
+            assert!(!supported_tiff(&tiff));
+        }
     }
 
     #[test]

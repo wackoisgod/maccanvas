@@ -64,7 +64,14 @@ impl Content {
 }
 
 pub(crate) fn valid_rtf(data: &[u8]) -> bool {
-    data.len() <= MAX_RTF && data.starts_with(b"{\\rtf") && !data.contains(&0)
+    // Embedded and linked objects (\object, \objdata, \objautlink, ...) can load
+    // remote content or target the receiving app, so that RTF is not shared.
+    data.len() <= MAX_RTF
+        && data.starts_with(b"{\\rtf")
+        && !data.contains(&0)
+        && !data
+            .windows(4)
+            .any(|word| word.eq_ignore_ascii_case(b"\\obj"))
 }
 
 pub(crate) use picture::{png_bytes, tiff_to_png};
@@ -498,6 +505,18 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtf_with_embedded_or_linked_objects_is_not_shared() {
+        assert!(valid_rtf(b"{\\rtf1\\ansi \\b Styled\\b0 }"));
+        for rtf in [
+            b"{\\rtf1{\\object\\objemb{\\*\\objdata 0105}}}".as_slice(),
+            b"{\\rtf1{\\object\\objautlink\\objupdate{\\*\\objclass Word.Document.8}}}",
+            b"{\\rtf1{\\OBJECT\\OBJDATA 01}}",
+        ] {
+            assert!(!valid_rtf(rtf));
+        }
+    }
 
     #[test]
     fn disabled_sharing_preserves_viewing_when_vendor_clipboard_data_is_opaque() {

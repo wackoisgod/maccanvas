@@ -32,7 +32,10 @@ use crate::{
 use serde_json::json;
 
 pub(crate) mod http;
+mod notes;
 mod shortcuts;
+
+pub use notes::{Note, NoteKind, markdown as notes_markdown, plain_text as notes_text};
 
 const REPOSITORY: &str = "false00/maccanvas";
 const ASSET: &str = "MacCanvas-windows-x64.exe";
@@ -55,6 +58,7 @@ pub struct Release {
     pub tag: String,
     pub size: u64,
     pub sha256: String,
+    pub notes: Vec<Note>,
     url: String,
 }
 
@@ -64,6 +68,7 @@ struct Metadata {
     draft: bool,
     prerelease: bool,
     html_url: String,
+    body: Option<String>,
     assets: Vec<Asset>,
 }
 
@@ -131,6 +136,7 @@ pub fn parse_release(bytes: &[u8], current: &str) -> Result<Option<Release>> {
         tag: metadata.tag_name,
         size: asset.size,
         sha256: sha256.to_ascii_lowercase(),
+        notes: notes::parse(metadata.body.as_deref().unwrap_or_default()),
         url: asset.browser_download_url.clone(),
     }))
 }
@@ -586,6 +592,9 @@ impl Updater {
                 tag: tag.clone(),
                 size: 1,
                 sha256: "0".repeat(64),
+                notes: notes::parse(
+                    "## Preview update\n\nThis local preview shows the update prompt without contacting GitHub.\n\n### What changed\n\n- **Release notes.** See what's new before you install.\n- **Verified installs.** Updates are still checked against the published SHA-256 digest.",
+                ),
                 url: format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{ASSET}"),
             }))))
             .map_err(failed)
@@ -657,7 +666,7 @@ mod tests {
         bytes[152..154].copy_from_slice(&[0x0b, 0x02]);
         let release = Release {
             version: Version::new(9, 0, 0), tag: "v9.0.0".into(), size: bytes.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(&bytes)), url: "https://github.com/false00/maccanvas/releases/download/v9.0.0/MacCanvas-windows-x64.exe".into(),
+            sha256: format!("{:x}", Sha256::digest(&bytes)), notes: Vec::new(), url: "https://github.com/false00/maccanvas/releases/download/v9.0.0/MacCanvas-windows-x64.exe".into(),
         };
         (bytes, release)
     }
@@ -675,6 +684,36 @@ mod tests {
         assert!(parse_release(&json, "0.2.1").unwrap().is_some());
         assert!(parse_release(&json, "9.0.0").unwrap().is_none());
         assert!(parse_release(&json, "10.0.0").unwrap().is_none());
+    }
+    #[test]
+    fn available_release_carries_its_published_notes() {
+        let (_, release) = fixture();
+        let mut json = metadata(&release);
+        assert!(
+            parse_release(&serde_json::to_vec(&json).unwrap(), "0.2.1")
+                .unwrap()
+                .unwrap()
+                .notes
+                .is_empty()
+        );
+        json["body"] = "## Faster connections\n\n- **Retries.** Cold starts recover.".into();
+        let notes = parse_release(&serde_json::to_vec(&json).unwrap(), "0.2.1")
+            .unwrap()
+            .unwrap()
+            .notes;
+        assert_eq!(
+            notes,
+            [
+                Note {
+                    kind: NoteKind::Heading,
+                    text: "Faster connections".into()
+                },
+                Note {
+                    kind: NoteKind::Bullet,
+                    text: "Retries. Cold starts recover.".into()
+                },
+            ]
+        );
     }
     #[test]
     fn optional_audio_assets_do_not_change_the_viewer_update_identity() {

@@ -131,13 +131,11 @@ enum WriterCommand {
     ClipboardServer(crate::clipboard::Packet),
     ClipboardLocal(Content),
     ClipboardEnabled(bool),
-    ClipboardFetch,
     DropFile {
         path: std::path::PathBuf,
         x: u16,
         y: u16,
     },
-    RequestFile(std::path::PathBuf),
     ExportDrag {
         request: crate::drag_out::ExportRequest,
         x: u16,
@@ -285,10 +283,6 @@ impl Session {
         self.post_file(WriterCommand::DropFile { path, x, y })
     }
 
-    pub fn request_file(&self, directory: std::path::PathBuf) -> Result<()> {
-        self.post_file(WriterCommand::RequestFile(directory))
-    }
-
     pub fn export_drag(
         &self,
         request: crate::drag_out::ExportRequest,
@@ -390,15 +384,6 @@ impl Session {
             return Ok(());
         }
         self.post(WriterCommand::ClipboardLocal(content))
-    }
-
-    pub fn request_clipboard(&self) -> Result<()> {
-        if !self.uses_hevc() || !self.control.clipboard_enabled.load(Ordering::Acquire) {
-            return Err(Error::Clipboard(
-                "Enable High Performance clipboard sharing first".into(),
-            ));
-        }
-        self.post(WriterCommand::ClipboardFetch)
     }
 
     pub fn take_clipboard(&self) -> Result<Option<Content>> {
@@ -787,7 +772,6 @@ fn write_loop(
             continue;
         }
         match incoming.recv_timeout(delay) {
-            Ok(WriterCommand::ClipboardFetch) => (),
             Ok(WriterCommand::ClipboardEnabled(enabled)) => clipboard.enable(writer, enabled)?,
             Ok(WriterCommand::ClipboardLocal(content)) => {
                 let Some(text) = content.text else {
@@ -816,11 +800,7 @@ fn write_loop(
                 }
                 last_request = Instant::now();
             }
-            Ok(
-                WriterCommand::DropFile { .. }
-                | WriterCommand::RequestFile(_)
-                | WriterCommand::ExportDrag { .. },
-            ) => (),
+            Ok(WriterCommand::DropFile { .. } | WriterCommand::ExportDrag { .. }) => (),
             Ok(WriterCommand::Input(command)) => {
                 command.write(writer)?;
                 if matches!(command, Command::Refresh { .. }) {

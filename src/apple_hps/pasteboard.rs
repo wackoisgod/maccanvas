@@ -1,6 +1,4 @@
 // Apple pasteboard framing adapted from iShareScreen (AGPL-3.0-or-later).
-use std::io::Cursor;
-
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use zeroize::Zeroizing;
 
@@ -8,6 +6,8 @@ use crate::{
     clipboard::{self, Content},
     error::{Error, Result},
 };
+
+use super::archive;
 
 pub(super) const SEND: u8 = 0x1f;
 const HEADER: usize = 16;
@@ -51,11 +51,9 @@ pub(super) fn send_content(content: &Content) -> Result<Zeroizing<Vec<u8>>> {
         .into_iter()
         .filter_map(|(uti, payload)| payload.map(|bytes| (uti, bytes)))
     {
-        archive.extend_from_slice(&(uti.len() as u32).to_be_bytes());
-        archive.extend_from_slice(uti);
+        archive::append_bytes(&mut archive, uti);
         archive.extend_from_slice(&[0; 8]); // Flavor flags and alias count.
-        archive.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        archive.extend_from_slice(payload);
+        archive::append_bytes(&mut archive, payload);
     }
     let uncompressed = archive.len();
     let mut wire = Zeroizing::new(Vec::with_capacity(
@@ -151,22 +149,6 @@ fn decode(compressed: &[u8], expanded: usize) -> Option<Content> {
     unpack(&archive[..expanded])
 }
 
-fn integer(reader: &mut Cursor<&[u8]>) -> Option<usize> {
-    let offset = reader.position() as usize;
-    let length = u32::from_be_bytes(reader.get_ref().get(offset..offset + 4)?.try_into().ok()?);
-    reader.set_position((offset + 4) as u64);
-    Some(length as usize)
-}
-
-fn bytes<'a>(reader: &mut Cursor<&'a [u8]>) -> Option<&'a [u8]> {
-    let length = integer(reader)?;
-    let start = reader.position() as usize;
-    let end = start.checked_add(length)?;
-    let value = reader.get_ref().get(start..end)?;
-    reader.set_position(end as u64);
-    Some(value)
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Flavor {
     Utf8,
@@ -196,10 +178,9 @@ fn flavor(uti: &[u8]) -> Option<Flavor> {
     })
 }
 
-fn unpack(archive: &[u8]) -> Option<Content> {
-    let mut reader = Cursor::new(archive);
-    while (reader.position() as usize) < archive.len() {
-        let item = read_item(&mut reader)?;
+fn unpack(mut input: &[u8]) -> Option<Content> {
+    while !input.is_empty() {
+        let item = read_item(&mut input)?;
         if !item.is_empty() {
             return Some(item);
         }
@@ -207,29 +188,16 @@ fn unpack(archive: &[u8]) -> Option<Content> {
     None
 }
 
-fn read_item(reader: &mut Cursor<&[u8]>) -> Option<Content> {
-    let count = integer(reader)?;
-    if count > 4096 {
-        return None;
-    }
+fn read_item(input: &mut &[u8]) -> Option<Content> {
     let mut content = Content::default();
     let mut text_flavor = None;
     let mut tiff = None;
-    for _ in 0..count {
-        let mut kind = flavor(bytes(reader)?);
-        integer(reader)?; // Flavor flags.
-        let aliases = integer(reader)?;
-        if aliases > 4096 {
-            return None;
-        }
-        for _ in 0..aliases {
-            bytes(reader)?;
-            let alias = bytes(reader)?;
-            if kind.is_none() {
-                kind = flavor(alias);
-            }
-        }
-        let data = bytes(reader)?;
+    for _ in 0..archive::count(input)? {
+        let mut alias = None;
+        let (kind, data) = archive::flavor(input, |name| {
+            alias = alias.or_else(|| flavor(name));
+        })?;
+        let kind = flavor(kind).or(alias);
         if data.is_empty() {
             continue;
         }
@@ -342,6 +310,21 @@ mod tests {
                     .map(String::as_str),
                 accepted.then_some(value)
             );
+        }
+    }
+
+    #[test]
+    fn archive_uses_aliases_only_when_the_primary_flavor_is_unknown() {
+        for (primary, alias) in [(b"unknown".as_slice(), UTF8), (UTF8, b"public.url")] {
+            let mut item = 1_u32.to_be_bytes().to_vec();
+            archive::append_bytes(&mut item, primary);
+            item.extend_from_slice(&0_u32.to_be_bytes());
+            item.extend_from_slice(&1_u32.to_be_bytes());
+            archive::append_bytes(&mut item, b"test namespace");
+            archive::append_bytes(&mut item, alias);
+            archive::append_bytes(&mut item, b"Clipboard text");
+            assert_eq!(&*unpack(&item).unwrap().text.unwrap(), "Clipboard text");
+            assert!(unpack(&item[..item.len() - 1]).is_none());
         }
     }
 

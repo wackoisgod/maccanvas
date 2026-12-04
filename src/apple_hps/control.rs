@@ -333,13 +333,6 @@ impl Channel {
         Ok(())
     }
 
-    pub fn request_file(&mut self, directory: std::path::PathBuf) -> Result<()> {
-        if let Some(request) = self.files.request(directory) {
-            self.send(&request)?;
-        }
-        Ok(())
-    }
-
     pub fn export_drag(
         &mut self,
         request: crate::drag_out::ExportRequest,

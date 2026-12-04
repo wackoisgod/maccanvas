@@ -1,17 +1,37 @@
-import { SshSharingOverlay } from "files.slint";
+import { LineEdit } from "std-widgets.slint";
+import { HostKeyCheck } from "files.slint";
 import { GlassPanel, GlassTheme, Button, CheckBox } from "glass.slint";
 
-export component ClipboardOverlay inherits SshSharingOverlay {
-    clipboard-view: true;
-}
-
-export component HighPerformanceClipboardOverlay inherits Rectangle {
+// Standard VNC: optional plain-text VNC sharing, or encrypted text over SSH.
+export component ClipboardOverlay inherits Rectangle {
     in-out property <bool> shared;
+    in property <string> mode;
+    in property <bool> ctrl-as-command: true;
+    in property <string> host;
+    in-out property <string> port: "22";
+    in-out property <string> username;
+    in-out property <string> password;
+    in property <bool> has-saved;
+    in-out property <bool> use-saved;
+    in property <bool> connected;
+    in property <bool> connecting;
+    in property <bool> busy;
+    in property <bool> key-pending;
+    in property <string> fingerprint;
+    in property <string> key-algorithm;
+    in property <string> key-command;
+    in property <string> status;
+    in property <string> error;
     callback changed();
     callback close();
-    callback copy-text();
     callback paste-text();
-    background: #00000033;
+    callback connect();
+    callback disconnect();
+    callback approve(bool);
+    callback cancel();
+    callback copy-text();
+    callback send-text();
+    background: GlassTheme.dark ? #00000099 : #00000033;
     TouchArea { clicked => { root.close(); } }
     FocusScope {
         init => { self.focus(); }
@@ -19,26 +39,106 @@ export component HighPerformanceClipboardOverlay inherits Rectangle {
         GlassPanel {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: min(510px, parent.width - 40px);
-            height: 230px;
+            width: min(520px, parent.width - 40px);
+            // Host-key text wraps beyond its computed height, so verification gets fixed room.
+            height: min(root.key-pending ? 470px : panel.preferred-height, parent.height - 40px);
             radius: 20px;
             raised: true;
             TouchArea { }
-            VerticalLayout {
+            panel := VerticalLayout {
                 padding: 20px;
                 spacing: 12px;
                 HorizontalLayout {
-                    Text { text: "Clipboard"; color: GlassTheme.ink; font-size: 20px; font-weight: 700; }
+                    Text { text: "Clipboard"; color: GlassTheme.ink; font-size: 20px; font-weight: 700; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
                     Button { text: "Done"; clicked => { root.close(); } }
                 }
-                CheckBox { text: "Share text, images, and RTF"; checked <=> root.shared; toggled => { root.changed(); } }
-                Text { text: "Copy in the Mac window to use the clipboard in Windows. Press Ctrl+V in the Mac window to paste from Windows."; color: GlassTheme.muted; wrap: word-wrap; }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Button { text: "Copy Mac clipboard"; enabled: root.shared; clicked => { root.copy-text(); } }
-                    Button { text: "Paste Windows clipboard"; enabled: root.shared; clicked => { root.paste-text(); } }
+                if root.error != "" : Text { text: root.error; accessible-label: "SSH error: " + root.error; color: GlassTheme.dark ? #ff6961 : #c62820; wrap: word-wrap; font-size: 12px; }
+                if root.key-pending : HostKeyCheck {
+                    host: root.host; port: root.port; fingerprint: root.fingerprint;
+                    key-algorithm: root.key-algorithm; key-command: root.key-command;
+                    approve(accepted) => { root.approve(accepted); }
                 }
+                if !root.key-pending : VerticalLayout {
+                    spacing: 12px;
+                    CheckBox { text: "Share plain text over VNC (not encrypted)"; checked <=> root.shared; toggled => { root.changed(); } }
+                    Text { text: root.mode; color: GlassTheme.muted; font-size: 12px; wrap: word-wrap; }
+                    // Keep this to one line; wrapped text inside conditionals is measured as a single line.
+                    if !root.ctrl-as-command : Text { text: "“Ctrl shortcuts act as Command” is off, so Ctrl+V can't paste from Windows."; color: GlassTheme.muted; font-size: 12px; }
+                    if !root.ctrl-as-command : Button { text: "Paste Windows text"; enabled: root.shared; clicked => { root.paste-text(); } }
+                    Text { text: "Encrypted text over SSH"; color: GlassTheme.ink; font-size: 15px; font-weight: 600; }
+                    if root.connected : HorizontalLayout {
+                        spacing: 8px;
+                        Button { text: "Copy Mac text"; enabled: !root.busy; clicked => { root.copy-text(); } }
+                        Button { text: "Send Windows text"; enabled: !root.busy; clicked => { root.send-text(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: root.busy ? "Cancel" : "Disconnect"; clicked => { if root.busy { root.cancel(); } else { root.disconnect(); } } }
+                    }
+                    if root.connected && root.status != "" : Text { text: root.status; color: GlassTheme.muted; font-size: 12px; wrap: word-wrap; }
+                    if !root.connected : VerticalLayout {
+                        spacing: 10px;
+                        Text { text: "Turn on Remote Login on the Mac: System Settings > General > Sharing."; color: GlassTheme.muted; font-size: 12px; wrap: word-wrap; }
+                        if root.has-saved : CheckBox { text: "Use saved Mac login (Windows Hello)"; checked <=> root.use-saved; enabled: !root.connecting; }
+                        if !root.use-saved : HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit { text <=> root.username; placeholder-text: "Mac username"; enabled: !root.connecting; accessible-label: "SSH Mac username"; }
+                            LineEdit { text <=> root.password; placeholder-text: "Password"; input-type: InputType.password; enabled: !root.connecting; accessible-label: "SSH Mac password"; }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button { text: root.connecting ? "Verifying..." : "Connect"; primary: true; enabled: !root.connecting; clicked => { root.connect(); } }
+                            if root.connecting : Button { text: "Cancel"; clicked => { root.disconnect(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text { text: "SSH port"; color: GlassTheme.muted; vertical-alignment: center; }
+                            LineEdit { text <=> root.port; enabled: !root.connecting; max-width: 90px; accessible-label: "SSH port"; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// High Performance: Screen Sharing carries the clipboard; Ctrl+C and Ctrl+V do the rest.
+export component HighPerformanceClipboardOverlay inherits Rectangle {
+    in-out property <bool> shared;
+    in property <bool> ctrl-as-command: true;
+    callback changed();
+    callback close();
+    callback paste-text();
+    background: GlassTheme.dark ? #00000099 : #00000033;
+    TouchArea { clicked => { root.close(); } }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => { if event.text == Key.Escape { root.close(); return accept; } return reject; }
+        GlassPanel {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(440px, parent.width - 40px);
+            height: panel.preferred-height;
+            radius: 20px;
+            raised: true;
+            TouchArea { }
+            panel := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                HorizontalLayout {
+                    Text { text: "Clipboard"; color: GlassTheme.ink; font-size: 20px; font-weight: 700; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "Done"; clicked => { root.close(); } }
+                }
+                CheckBox { text: "Share clipboard with Mac"; checked <=> root.shared; toggled => { root.changed(); } }
+                Text {
+                    text: !root.shared
+                        ? "Off for all your Macs. Windows and the Mac keep separate clipboards."
+                        : root.ctrl-as-command
+                        ? "Copy and paste with Ctrl+C and Ctrl+V. Text, links, images, and rich text work both ways."
+                        : "“Ctrl shortcuts act as Command” is off, so Ctrl+V can't paste from Windows. Use the button below. Mac copies still reach Windows automatically.";
+                    color: GlassTheme.muted;
+                    wrap: word-wrap;
+                }
+                // Ctrl+V only sends the Windows clipboard when Ctrl acts as Command.
+                if root.shared && !root.ctrl-as-command : Button { text: "Paste Windows clipboard"; clicked => { root.paste-text(); } }
             }
         }
     }

@@ -112,12 +112,10 @@ pub(super) fn run(
             match incoming.try_recv() {
                 Ok(WriterCommand::Input(command)) => client.input(command)?,
                 Ok(WriterCommand::DropFile { path, x, y }) => client.drop_file(&path, x, y)?,
-                Ok(WriterCommand::RequestFile(directory)) => client.request_file(directory)?,
                 Ok(WriterCommand::ExportDrag { request, x, y }) => {
                     client.export_drag(request, x, y)?
                 }
                 Ok(WriterCommand::ClipboardEnabled(enabled)) => client.share_clipboard(enabled)?,
-                Ok(WriterCommand::ClipboardFetch) => client.request_clipboard()?,
                 Ok(WriterCommand::ClipboardLocal(content)) => {
                     match client.send_clipboard(&content) {
                         Ok(()) => {
