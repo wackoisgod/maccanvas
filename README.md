@@ -25,7 +25,7 @@ One portable viewer. No extra DLLs or subscription.
 - **Familiar controls:** mouse, keyboard, Windows-sensitive scrolling, full screen, and optional Ctrl-to-Command shortcuts.
 - **Glass-inspired appearance:** black/charcoal in dark mode, Apple-style whites and grays in light mode, and system-blue controls. Follows Windows appearance preferences.
 - **Easy updates:** checks the official release on launch and prompts before a verified, one-click update and restart.
-- **Clipboard and files:** opt-in VNC text sharing, encrypted Unicode clipboard, and verified SFTP file transfers.
+- **Clipboard and files:** text, links, images, rich text, and file drag and drop in High Performance mode, plus opt-in VNC text sharing and verified SFTP transfers.
 - **Local security audit:** structured JSONL evidence, process ancestry, connection history, and file-transfer receipts.
 
 ## Install
@@ -42,7 +42,8 @@ on launch, including after an in-app update. Use `-NoShortcut` to skip both.
 Prefer portable? Download `MacCanvas-windows-x64.exe`
 from [Releases](https://github.com/false00/maccanvas/releases/latest) and run it.
 
-When a newer version is available, choose **Update & restart** or **Later**.
+When a newer version is available, choose **What's new** to read its release
+notes, then **Update & restart** or **Later**.
 Disconnect first if a Mac session is active. The app verifies the download and
 updates its own executable without changing saved Macs or credentials.
 Its folder must be writable. **Check updates** in the sidebar retries the check;
@@ -86,9 +87,9 @@ bandwidth ranges. The Mac can choose a fallback or ignore compression hints.
 Choose **30 FPS** for lower decoding load or **60 FPS** for smoother motion.
 HEVC uses **Mac account** login and needs a compatible Apple-silicon Mac
 running macOS 14 or later and UDP access on the VNC port and the next port
-(normally `5900` and `5901`). It shares the physical desktop without changing
-the Mac's resolution or installing a Mac helper. Native CPU decoding is bundled;
-no Windows codec extension is required.
+(normally `5900` and `5901`). The default shares the physical desktop at its current
+resolution. The optional 1440p virtual desktop also uses macOS Screen Sharing.
+Native CPU decoding is bundled; no Windows codec extension is required.
 
 The HEVC presets request different frame-rate ceilings, not fixed bitrates.
 Actual FPS depends on the Mac, network, and Windows decoding capacity. The VNC
@@ -167,10 +168,12 @@ The optional converter uses standard LOAS/WAVE pipes, not a linked viewer codec.
 
 ## Clipboard and files
 
-High Performance sessions share plain text and web URLs over Apple's encrypted
-Screen Sharing connection. Copy in the Mac window as usual. Press Ctrl+V in the
-Mac window to send Windows text and paste it. Open **Clipboard** to pause
-sharing or explicitly copy from the Mac or paste from Windows.
+In a High Performance session, the clipboard is shared through Apple's encrypted
+Screen Sharing connection by default. Copy and paste with Ctrl+C and Ctrl+V in
+the Mac window as usual. Both directions support Unicode text, URLs, PNG images,
+and RTF in apps that provide or accept those formats. The toolbar shows
+**Clipboard: On** or **Off**; to keep the clipboards separate, open it and clear
+**Share clipboard with Mac**. The choice is remembered for all Macs.
 
 For a standard VNC session, click **Copy Mac** to open the Clipboard panel and
 enable optional VNC text sharing. Standard VNC supports Latin-1. Unicode
@@ -190,8 +193,10 @@ fingerprint before trusting a new Mac. Saved Mac logins require fresh Windows He
 
 Send or receive single files without overwriting existing files. Uploads are
 SHA-256 checked by reading them back before the final file is created.
-Folders, images/rich-text clipboard formats, and Apple's proprietary drag-and-drop
-transfer are not supported. [Setup and compatibility](docs/sharing.md).
+In High Performance mode, drag a file from Explorer onto the Mac desktop or
+an open Finder folder in MacCanvas. To download, drag a file from Finder out
+of MacCanvas and drop it into a Windows Explorer folder.
+[Setup and compatibility](docs/sharing.md).
 
 ## Saved-login privacy
 
@@ -278,11 +283,25 @@ launching; remove it with `Remove-Item Env:MACCANVAS_VIDEO_DECODER` to return to
 automatic selection. `SLINT_BACKEND=winit-software` selects software UI rendering.
 Use `MACCANVAS_VIDEO_DECODER=d3d11` to test the Intel/AMD-first D3D11 path on a
 hybrid system, or `MACCANVAS_VIDEO_DECODER=nvdec` to test NVIDIA NVDEC only.
+Unset the variable or set it to `auto` to follow Windows' GPU selection.
+
+**1440p virtual Mac desktop (experimental)** reconnects and requests a 2560 × 1440
+Retina desktop using the Mac's built-in High Performance server. A confirmed virtual
+desktop is recorded as `media.hevc.virtual_display.active`. The display command is
+documented in [iShareScreen](https://github.com/renegadelink/iShareScreen/blob/main/docs/apple_vnc_rfc.md#109-dynamic-resolution-in-media-mode)
+and [OpenScreens](https://github.com/burakgon/OpenScreens/blob/main/docs/apple-screen-sharing-notes.md#virtual-displays).
+
 To compare FFmpeg software decoding, build the optional bridge alongside `maccanvas.exe`
 with `scripts/build-ffmpeg-decoder.ps1 -Sdk <FFmpeg-8.x-shared-SDK> -Destination <viewer-folder>`.
 Use an x64 Windows shared SDK with `include`, `lib`, and `bin` directories. Launch the
 `Launch-FFmpeg.cmd` beside the viewer, or set `MACCANVAS_VIDEO_DECODER=ffmpeg` before launching it.
 The viewer labels this session **FFmpeg CPU**, and `--video-info` reports any bridge load error.
+The standard single-executable build includes libde265 as its software fallback.
+
+The bridge was tested with the [BtbN FFmpeg builds](https://github.com/BtbN/FFmpeg-Builds/releases)
+x64 LGPL shared SDK `ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip` reporting
+`n8.1.3-41-ga8029b6528-20261126`, with archive SHA-256
+`0543d7bb6126570ead0f5d24d9aa307231d7716802ba06e73594f5030969a231`.
 
 HEVC session logs include five-second rates for assembled, decoded and presented
 frames, plus p95 frame spacing, assembly-to-presentation time for software frames,
@@ -300,13 +319,7 @@ original HEVC negotiation. Applying a color mode reconnects.
 
 **Scale small FFmpeg windows
 before color conversion** applies live to 4:4:4 viewports up to 640,000 pixels.
-**1440p virtual Mac desktop (experimental)** reconnects and requests a 2560 × 1440
-Retina desktop using the Mac's built-in High Performance server. A confirmed virtual
-desktop is recorded as `media.hevc.virtual_display.active`. The display command is
-documented in [iShareScreen](https://github.com/renegadelink/iShareScreen/blob/main/docs/apple_vnc_rfc.md#109-dynamic-resolution-in-media-mode)
-and [OpenScreens](https://github.com/burakgon/OpenScreens/blob/main/docs/apple-screen-sharing-notes.md#virtual-displays).
-These are explicit diagnostic overrides; unset the variable or use `auto` to
-follow Windows' GPU selection.
+
 Windows GPU decoding and color conversion use NVDEC or D3D11. To request
 presentation without CPU readback, set `MACCANVAS_GPU_PRESENTATION=shared`
 before starting the viewer. MacCanvas requests desktop OpenGL and shares the

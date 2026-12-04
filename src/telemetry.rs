@@ -146,17 +146,17 @@ impl Monitor {
     pub fn presented(&mut self, now: Instant, assembled: Option<Instant>) {
         self.displayed += 1;
         self.video_displayed += 1;
-        if let Some(previous) = self.last_present.replace(now) {
-            if self.frame_intervals.len() < 1024 {
-                self.frame_intervals
-                    .push(now.saturating_duration_since(previous).as_secs_f64() * 1000.0);
-            }
+        if let Some(previous) = self.last_present.replace(now)
+            && self.frame_intervals.len() < 1024
+        {
+            self.frame_intervals
+                .push(now.saturating_duration_since(previous).as_secs_f64() * 1000.0);
         }
-        if let Some(assembled) = assembled {
-            if self.presentation_delays.len() < 1024 {
-                self.presentation_delays
-                    .push(now.saturating_duration_since(assembled).as_secs_f64() * 1000.0);
-            }
+        if let Some(assembled) = assembled
+            && self.presentation_delays.len() < 1024
+        {
+            self.presentation_delays
+                .push(now.saturating_duration_since(assembled).as_secs_f64() * 1000.0);
         }
     }
 

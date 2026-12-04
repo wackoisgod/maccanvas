@@ -1,4 +1,5 @@
 pub mod native;
+mod picture;
 
 use std::io::{Read, Write};
 
@@ -9,6 +10,71 @@ use crate::error::{Error, Result};
 
 pub const ENCODING: i32 = i32::from_be_bytes([0xc0, 0xa1, 0xe5, 0xce]);
 pub const MAX_TEXT: usize = 1024 * 1024;
+const MAX_RTF: usize = MAX_TEXT;
+const MAX_PNG: usize = 6 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct Content {
+    pub text: Option<Zeroizing<String>>,
+    pub png: Option<Zeroizing<Vec<u8>>>,
+    pub rtf: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl Content {
+    pub fn text(text: Zeroizing<String>) -> Self {
+        Self {
+            text: Some(text),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none() && self.png.is_none() && self.rtf.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(text) = &self.text {
+            validate(text, true)?;
+        }
+        if self
+            .png
+            .as_ref()
+            .is_some_and(|png| picture::png_bytes(png) != Some(png.as_slice()))
+        {
+            return Err(Error::Clipboard(
+                "PNG clipboard data is invalid or exceeds its size limit".into(),
+            ));
+        }
+        if self.rtf.as_ref().is_some_and(|rtf| !valid_rtf(rtf)) {
+            return Err(Error::Clipboard(
+                "RTF clipboard data is invalid or exceeds 1 MiB".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn audit(&self, direction: &'static str) -> serde_json::Value {
+        serde_json::json!({
+            "clipboard.direction": direction,
+            "clipboard.text_bytes": self.text.as_ref().map_or(0, |text| text.len()),
+            "clipboard.png_bytes": self.png.as_ref().map_or(0, |png| png.len()),
+            "clipboard.rtf_bytes": self.rtf.as_ref().map_or(0, |rtf| rtf.len()),
+        })
+    }
+}
+
+pub(crate) fn valid_rtf(data: &[u8]) -> bool {
+    // Embedded and linked objects (\object, \objdata, \objautlink, ...) can load
+    // remote content or target the receiving app, so that RTF is not shared.
+    data.len() <= MAX_RTF
+        && data.starts_with(b"{\\rtf")
+        && !data.contains(&0)
+        && !data
+            .windows(4)
+            .any(|word| word.eq_ignore_ascii_case(b"\\obj"))
+}
+
+pub(crate) use picture::{png_bytes, tiff_to_png};
 const TEXT: u32 = 1;
 const CAPS: u32 = 1 << 24;
 const REQUEST: u32 = 1 << 25;
@@ -439,6 +505,18 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtf_with_embedded_or_linked_objects_is_not_shared() {
+        assert!(valid_rtf(b"{\\rtf1\\ansi \\b Styled\\b0 }"));
+        for rtf in [
+            b"{\\rtf1{\\object\\objemb{\\*\\objdata 0105}}}".as_slice(),
+            b"{\\rtf1{\\object\\objautlink\\objupdate{\\*\\objclass Word.Document.8}}}",
+            b"{\\rtf1{\\OBJECT\\OBJDATA 01}}",
+        ] {
+            assert!(!valid_rtf(rtf));
+        }
+    }
 
     #[test]
     fn disabled_sharing_preserves_viewing_when_vendor_clipboard_data_is_opaque() {
