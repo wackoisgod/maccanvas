@@ -111,17 +111,27 @@ pub(super) fn run(
         for _ in 0..128 {
             match incoming.try_recv() {
                 Ok(WriterCommand::Input(command)) => client.input(command)?,
-                Ok(WriterCommand::ClipboardEnabled(false)) | Ok(WriterCommand::Complete { .. }) => {
+                Ok(WriterCommand::DropFile { path, x, y }) => client.drop_file(&path, x, y)?,
+                Ok(WriterCommand::ExportDrag { request, x, y }) => {
+                    client.export_drag(request, x, y)?
                 }
-                Ok(
-                    WriterCommand::ClipboardEnabled(true)
-                    | WriterCommand::ClipboardLocal(_)
-                    | WriterCommand::ClipboardServer(_),
-                ) => {
-                    return Err(Error::Clipboard(
-                        "HEVC uses the encrypted SSH controls in Clipboard".into(),
-                    ));
+                Ok(WriterCommand::ClipboardEnabled(enabled)) => client.share_clipboard(enabled)?,
+                Ok(WriterCommand::ClipboardLocal(content)) => {
+                    match client.send_clipboard(&content) {
+                        Ok(()) => {
+                            let mut attributes = content.audit("windows_to_mac");
+                            attributes["network.encrypted"] = json!(true);
+                            request
+                                .audit
+                                .event("clipboard.sent", Level::Info, attributes)?;
+                        }
+                        Err(Error::Clipboard(message)) => events
+                            .send((request.generation, Event::Warning(message)))
+                            .map_err(|_| Error::Protocol("Connection window closed".into()))?,
+                        Err(error) => return Err(error),
+                    }
                 }
+                Ok(WriterCommand::ClipboardServer(_) | WriterCommand::Complete { .. }) => (),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
@@ -134,6 +144,30 @@ pub(super) fn run(
                 Err(error) => return Err(error),
             },
         };
+        if let Some(content) = client.take_clipboard() {
+            let mut pending = control
+                .clipboard_text
+                .lock()
+                .map_err(|_| Error::Clipboard("Clipboard queue is unavailable".into()))?;
+            if control.clipboard_enabled.load(Ordering::Acquire) {
+                let mut attributes = content.audit("mac_to_windows");
+                attributes["network.encrypted"] = json!(true);
+                request
+                    .audit
+                    .event("clipboard.received", Level::Info, attributes)?;
+                *pending = Some(content);
+            }
+        }
+        if let Some(status) = client.take_file_status() {
+            events
+                .send((request.generation, Event::FileTransfer(status)))
+                .map_err(|_| Error::Protocol("Connection window closed".into()))?;
+        }
+        if let Some(active) = client.take_remote_drag() {
+            events
+                .send((request.generation, Event::RemoteFileDrag(active)))
+                .map_err(|_| Error::Protocol("Connection window closed".into()))?;
+        }
         if let Some((update, point_scale)) = client.cursor_status() {
             events
                 .send((

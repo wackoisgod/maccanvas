@@ -1,10 +1,13 @@
 //! Native Apple High Performance transport, ported from iShareScreen (AGPL-3.0-or-later).
+mod archive;
 mod audio;
 mod bplist;
 mod control;
 mod crypto;
 pub mod cursor;
+mod file_transfer;
 mod offers;
+mod pasteboard;
 mod rtp;
 mod software;
 #[cfg(test)]
@@ -200,6 +203,49 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn share_clipboard(&mut self, enabled: bool) -> Result<()> {
+        self.channel.share_clipboard(enabled)
+    }
+
+    pub fn send_clipboard(&mut self, content: &crate::clipboard::Content) -> Result<()> {
+        self.channel.send_clipboard(content)
+    }
+
+    pub fn take_clipboard(&mut self) -> Option<crate::clipboard::Content> {
+        self.channel.take_clipboard()
+    }
+
+    pub(crate) fn drop_file(&mut self, path: &std::path::Path, x: u16, y: u16) -> Result<()> {
+        self.channel.drop_file(path, x, y, self.backing)?;
+        self.record_file_audit()
+    }
+
+    pub(crate) fn take_file_status(&mut self) -> Option<String> {
+        self.channel.files.status.take()
+    }
+
+    pub(crate) fn export_drag(
+        &mut self,
+        request: crate::drag_out::ExportRequest,
+        x: u16,
+        y: u16,
+    ) -> Result<()> {
+        self.channel.export_drag(request, x, y, self.backing)?;
+        self.record_file_audit()
+    }
+
+    /// Persist transfer receipts before any more file data crosses the connection.
+    fn record_file_audit(&mut self) -> Result<()> {
+        for (name, level, attributes) in self.channel.files.audit.drain(..) {
+            self.scope.critical(name, level, attributes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_remote_drag(&mut self) -> Option<Option<String>> {
+        self.channel.files.drag_changed.take()
+    }
+
     pub fn open(
         mut stream: Metered<TcpStream>,
         credentials: &Credentials,
@@ -867,6 +913,7 @@ impl Client {
                 Notice::Unsupported(_) => (),
             }
         }
+        self.record_file_audit()?;
         while let Some(packet) = self.early.pop_front() {
             self.media(&packet, now)?;
         }

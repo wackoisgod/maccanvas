@@ -16,14 +16,16 @@ use serde_json::json;
 use slint::{
     ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
     language::{PointerEventButton, PointerEventKind},
+    winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent},
 };
 use uuid::Uuid;
 
 use maccanvas::{
     audit::{Level, Scope},
     auth::Credentials,
-    clipboard::native,
+    clipboard::{Content, native},
     credentials::{AuditedVault, CredentialSource, CredentialStore},
+    drag_out::{self, NativeDrag},
     error::{Error, Result},
     framebuffer::Framebuffer,
     geometry::{Extent, Viewport},
@@ -68,7 +70,8 @@ struct State {
     audio_restart: bool,
     network_logged: Instant,
     clipboard: native::Watcher,
-    pending_clipboard: Option<(u32, zeroize::Zeroizing<String>)>,
+    pending_clipboard: Option<(u32, Content)>,
+    clipboard_copy_until: Option<(Instant, u32)>,
     generation: u64,
     frames: Frames,
     frame: Option<Arc<Framebuffer>>,
@@ -82,6 +85,7 @@ struct State {
     ticket: u64,
     layout: (f32, f32, f32),
     buttons: u8,
+    remote_drag_name: Option<String>,
     pointer: (u16, u16),
     pending_pointer: Option<(u16, u16)>,
     scroll: input::ScrollAccumulator,
@@ -141,6 +145,7 @@ impl State {
 
     fn release(&mut self) -> Result<()> {
         self.pending_pointer = None;
+        self.remote_drag_name = None;
         self.scroll.clear();
         let keys: Vec<_> = self.keys.drain().map(|(_, value)| value).collect();
         let modifiers = std::mem::take(&mut self.modifiers);
@@ -551,6 +556,7 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
         state.audio_restart = false;
         state.clipboard = native::Watcher::default();
         state.pending_clipboard = None;
+        state.clipboard_copy_until = None;
         state
             .frames
             .lock()
@@ -571,7 +577,7 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     };
     app.set_connected(false);
     app.set_hevc_active(false);
-    app.set_clipboard_shared(state.borrow().settings.clipboard_enabled);
+    app.set_clipboard_shared(state.borrow().settings.clipboard_for(false));
     app.set_connecting(false);
     app.set_clipboard_open(false);
     app.set_audio_open(false);
@@ -630,6 +636,7 @@ fn start_connection(
     state.last_displayed_frame = 0;
     state.clipboard = native::Watcher::default();
     state.pending_clipboard = None;
+    state.clipboard_copy_until = None;
     state.network_logged = Instant::now();
     state.files.reset_network();
     let request = Request {
@@ -637,7 +644,9 @@ fn start_connection(
             "profile.id":profile.id, "server.address":profile.host, "server.port":profile.port,
             "vnc.session.generation":state.generation,
         })),
-        clipboard: state.settings.clipboard_enabled,
+        clipboard: state
+            .settings
+            .clipboard_for(state.settings.streaming.encoding.is_hevc()),
         profile: profile.clone(),
         credentials,
         streaming: state.settings.streaming,
@@ -844,19 +853,22 @@ fn tick_reconnect(
     Ok(())
 }
 
-fn paste_windows(app: &App, state: &mut State) -> Result<()> {
-    if state.session.as_ref().is_some_and(Session::uses_hevc) {
-        return Err(Error::Clipboard(
-            "Use the encrypted SSH controls in Clipboard while using HEVC".into(),
-        ));
-    }
+fn paste_windows(app: &App, state: &mut State, explicit: bool) -> Result<()> {
     let owner = window_handle(app)?;
-    if let Some((sequence, text)) = state.clipboard.paste(owner)? {
-        let session = state
-            .session
-            .as_ref()
-            .ok_or_else(|| Error::Clipboard("Connect to your Mac first".into()))?;
-        session.send_clipboard(text)?;
+    let session = state
+        .session
+        .as_ref()
+        .ok_or_else(|| Error::Clipboard("Connect to your Mac first".into()))?;
+    let clipboard = if session.uses_hevc() {
+        state.clipboard.changed_content(owner, explicit)?
+    } else {
+        state
+            .clipboard
+            .paste(owner)?
+            .map(|(sequence, text)| (sequence, Content::text(text)))
+    };
+    if let Some((sequence, content)) = clipboard {
+        session.send_clipboard_content(content)?;
         state.clipboard.sent(sequence);
     }
     Ok(())
@@ -866,29 +878,34 @@ fn tick_clipboard(app: &App, state: &mut State) -> Result<()> {
     let Some(session) = &state.session else {
         return Ok(());
     };
-    if session.uses_hevc() {
-        app.set_clipboard_mode("HEVC uses the encrypted SSH clipboard.".into());
+    let hevc = session.uses_hevc();
+    if !hevc {
+        app.set_clipboard_mode(
+            if session.clipboard_utf8() {
+                "UTF-8 negotiated: Unicode plain text is available."
+            } else {
+                "Standard VNC: Latin-1 text only. Use SSH for other Unicode characters."
+            }
+            .into(),
+        );
+    }
+    if !state.settings.clipboard_for(hevc) {
         return Ok(());
     }
-    app.set_clipboard_mode(
-        if session.clipboard_utf8() {
-            "UTF-8 negotiated: Unicode plain text is available."
-        } else {
-            "Standard VNC: Latin-1 text only. Use SSH for other Unicode characters."
-        }
-        .into(),
-    );
-    if !state.settings.clipboard_enabled {
-        return Ok(());
-    }
-    if let Some(text) = session.take_clipboard()? {
-        state.pending_clipboard = Some((native::sequence(), text));
+    if let Some(content) = session.take_clipboard()? {
+        state.pending_clipboard = Some((native::sequence(), content));
     }
     let owner = window_handle(app)?;
-    if !native::foreground(owner) || !app.get_canvas_focused() || app.get_modal_open() {
+    let active = native::foreground(owner) && app.get_canvas_focused();
+    let explicit_copy = hevc
+        && state.clipboard_copy_until.is_some_and(|(until, sequence)| {
+            Instant::now() < until && sequence == native::sequence()
+        });
+    if app.get_modal_open() || (!active && !explicit_copy) {
         return Ok(());
     }
-    if let Some((sequence, text)) = state.pending_clipboard.take() {
+    if let Some((sequence, content)) = state.pending_clipboard.take() {
+        state.clipboard_copy_until = None;
         if sequence != native::sequence() {
             session.scope().event(
                 "clipboard.superseded",
@@ -896,13 +913,11 @@ fn tick_clipboard(app: &App, state: &mut State) -> Result<()> {
                 json!({"clipboard.reason":"windows_clipboard_changed"}),
             )?;
         } else {
-            state.clipboard.receive(owner, &text)?;
+            state.clipboard.receive_content(owner, &content)?;
             session.scope().event(
                 "clipboard.applied",
                 Level::Info,
-                json!({
-                    "clipboard.direction":"mac_to_windows", "clipboard.text_bytes":text.len(),
-                }),
+                content.audit("mac_to_windows"),
             )?;
         }
     }
@@ -1079,6 +1094,61 @@ fn window_handle(app: &App) -> Result<isize> {
     }
 }
 
+fn begin_explorer_drag(app: &App, state: &mut State) -> Result<Option<NativeDrag>> {
+    if state.remote_drag_name.is_none()
+        || state.buttons != 1
+        || !app.get_connected()
+        || app.get_modal_open()
+    {
+        return Ok(None);
+    }
+    let owner = window_handle(app)?;
+    if !drag_out::pointer_left_window(owner) {
+        return Ok(None);
+    }
+    let Some(name) = state.remote_drag_name.take() else {
+        return Ok(None);
+    };
+    let (drag, request) = NativeDrag::new(name).map_err(|error| {
+        Error::Display(format!("Could not start the Windows file drag. {error}"))
+    })?;
+    let (x, y) = state.pointer;
+    state
+        .session
+        .as_ref()
+        .ok_or_else(|| Error::Configuration("Connect to your Mac first".into()))?
+        .export_drag(request, x, y)?;
+    state.pending_pointer = None;
+    state.buttons = 0;
+    Ok(Some(drag))
+}
+
+fn drop_windows_file(app: &App, state: &State, path: &std::path::Path) -> Result<()> {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+
+    if !app.get_connected() || app.get_modal_open() || !app.get_hevc_active() {
+        return Ok(());
+    }
+    let (Some(viewport), Some(session)) = (state.viewport, state.session.as_ref()) else {
+        return Ok(());
+    };
+    let origin = app
+        .window()
+        .with_winit_window(|window| window.inner_position())
+        .ok_or_else(|| Error::Display("The native window is unavailable.".into()))?
+        .map_err(|error| Error::Display(error.to_string()))?;
+    let mut cursor = POINT::default();
+    // SAFETY: Windows writes the screen position to a valid POINT.
+    unsafe { GetCursorPos(&mut cursor) }.map_err(|error| Error::Display(error.to_string()))?;
+    let scale = app.window().scale_factor();
+    let x = (cursor.x - origin.x) as f32 / scale - app.get_canvas_origin_x();
+    let y = (cursor.y - origin.y) as f32 / scale - app.get_canvas_origin_y();
+    if let Some((x, y)) = viewport.to_remote(x, y, false) {
+        session.drop_file(path.to_owned(), x, y)?;
+    }
+    Ok(())
+}
+
 fn tick_audio(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     let result = {
         let mut state = state.borrow_mut();
@@ -1132,6 +1202,12 @@ fn tick_audio(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     Ok(())
 }
 
+fn release_notes(release: &updates::Release) -> slint::StyledText {
+    slint::StyledText::from_markdown(&updates::notes_markdown(&release.notes)).unwrap_or_else(
+        |_| slint::StyledText::from_plain_text(&updates::notes_text(&release.notes)),
+    )
+}
+
 fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     loop {
         let event = state.borrow().updater.event()?;
@@ -1145,6 +1221,8 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
                     Ok(Some(release)) => {
                         app.set_update_available(true);
                         app.set_update_version(release.version.to_string().into());
+                        app.set_update_notes(release_notes(&release));
+                        app.set_update_notes_text(updates::notes_text(&release.notes).into());
                         app.set_update_status("A new version is available. The download will be verified before installation. Saved Macs and logins stay.".into());
                         app.set_update_banner(true);
                         state.updater.release = Some(release);
@@ -1152,6 +1230,9 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
                     Ok(None) => {
                         state.updater.release = None;
                         app.set_update_available(false);
+                        app.set_update_notes(slint::StyledText::default());
+                        app.set_update_notes_text("".into());
+                        app.set_update_notes_open(false);
                         app.set_update_banner(false);
                         app.set_update_status(
                             format!("You're up to date ({}).", maccanvas::VERSION).into(),
@@ -1309,7 +1390,7 @@ pub fn run(
     app.set_ctrl_as_command(settings.ctrl_as_command);
     app.set_sidebar_open(settings.sidebar_open || settings.profiles.is_empty());
     app.set_show_fps(settings.show_fps);
-    app.set_clipboard_shared(settings.clipboard_enabled);
+    app.set_clipboard_shared(settings.clipboard_for(settings.streaming.encoding.is_hevc()));
     app.set_audio_muted(settings.audio.muted);
     app.set_audio_volume(f32::from(settings.audio.volume));
     match maccanvas::audio::codec_available() {
@@ -1373,6 +1454,7 @@ pub fn run(
         network_logged: Instant::now(),
         clipboard: native::Watcher::default(),
         pending_clipboard: None,
+        clipboard_copy_until: None,
         generation: 0,
         frames: Arc::new(Mutex::new(None)),
         frame: None,
@@ -1386,6 +1468,7 @@ pub fn run(
         ticket: 0,
         layout: (0.0, 0.0, 0.0),
         buttons: 0,
+        remote_drag_name: None,
         pointer: (0, 0),
         pending_pointer: None,
         scroll: input::ScrollAccumulator::default(),
@@ -1661,8 +1744,13 @@ pub fn run(
                 if let Some(session) = &state.session {
                     session.share_clipboard(enabled)?;
                 }
-                state.settings.clipboard_enabled = enabled;
+                if state.session.as_ref().is_some_and(Session::uses_hevc) {
+                    state.settings.hevc_clipboard_enabled = enabled;
+                } else {
+                    state.settings.clipboard_enabled = enabled;
+                }
                 state.pending_clipboard = None;
+                state.clipboard_copy_until = None;
                 state.clipboard = native::Watcher::default();
                 state.persist()
             })();
@@ -1677,7 +1765,7 @@ pub fn run(
         if let Some(app) = weak.upgrade() {
             let result = (|| -> Result<()> {
                 let mut state = paste_state.borrow_mut();
-                paste_windows(&app, &mut state)?;
+                paste_windows(&app, &mut state, true)?;
                 state.release()?;
                 for command in [
                     Command::Key {
@@ -1904,6 +1992,17 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
+    let drop_state = state.clone();
+    app.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::DroppedFile(path) = event
+            && let Some(app) = weak.upgrade()
+            && let Err(error) = drop_windows_file(&app, &drop_state.borrow(), path)
+        {
+            notify(&app, error);
+        }
+        EventResult::Propagate
+    });
+    let weak = app.as_weak();
     let pointer_state = state.clone();
     app.on_pointer_event(move |x, y, event| {
         let Some(app) = weak.upgrade() else { return };
@@ -1921,8 +2020,7 @@ pub fn run(
                 PointerEventButton::Right => 4,
                 _ => 0,
             };
-            let position = viewport.to_remote(x, y, state.buttons != 0);
-            if let Some((x, y)) = position {
+            if let Some((x, y)) = viewport.to_remote(x, y, state.buttons != 0) {
                 if event.kind == PointerEventKind::Move {
                     state.pending_pointer = Some((x, y));
                 } else if button != 0 {
@@ -1931,6 +2029,9 @@ pub fn run(
                         state.buttons |= button;
                     }
                     if event.kind == PointerEventKind::Up {
+                        if button == 1 {
+                            state.remote_drag_name = None;
+                        }
                         state.buttons &= !button;
                     }
                     state.pointer = (x, y);
@@ -1989,9 +2090,17 @@ pub fn run(
                 && app.get_clipboard_shared()
                 && (event.modifiers.meta || (event.modifiers.control && app.get_ctrl_as_command()))
                 && !event.modifiers.alt
-                && matches!(event.text.as_str(), "v" | "V")
             {
-                paste_windows(&app, &mut state)?;
+                match event.text.as_str() {
+                    "v" | "V" => paste_windows(&app, &mut state, false)?,
+                    "c" | "C" | "x" | "X"
+                        if state.session.as_ref().is_some_and(Session::uses_hevc) =>
+                    {
+                        state.clipboard_copy_until =
+                            Some((Instant::now() + Duration::from_secs(2), native::sequence()));
+                    }
+                    _ => (),
+                }
             }
             let modifiers = [
                 event.modifiers.shift,
@@ -2187,7 +2296,7 @@ pub fn run(
                         app.set_connected(true);
                         let hevc = timer_state.borrow().session.as_ref().is_some_and(Session::uses_hevc);
                         app.set_hevc_active(hevc);
-                        app.set_clipboard_shared(!hevc && timer_state.borrow().settings.clipboard_enabled);
+                        app.set_clipboard_shared(timer_state.borrow().settings.clipboard_for(hevc));
                         app.set_status(
                             format!("Connected to {} ({server_name})", profile.name).into(),
                         );
@@ -2211,6 +2320,11 @@ pub fn run(
                         }
                     }
                     Event::Warning(message) => notify(&app, message),
+                    Event::FileTransfer(message) => app.set_status(message.into()),
+                    Event::RemoteFileDrag(name) => {
+                        let mut state = timer_state.borrow_mut();
+                        state.remote_drag_name = name.filter(|_| state.buttons & 1 != 0);
+                    }
                     Event::Cursor { update, point_scale } => {
                         app.set_remote_cursor_scale(point_scale);
                         match update {
@@ -2286,6 +2400,19 @@ pub fn run(
                 tick_clipboard(&app, &mut timer_state.borrow_mut())?;
                 files_ui::tick(&app,&mut timer_state.borrow_mut())?;
                 tick_video(&app, &timer_state)?;
+                let explorer_drag = begin_explorer_drag(&app, &mut timer_state.borrow_mut())?;
+                if let Some(drag) = explorer_drag {
+                    let weak = app.as_weak();
+                    slint::Timer::single_shot(Duration::ZERO, move || {
+                        // OLE runs a nested Windows message loop. The viewer
+                        // state is no longer borrowed when that loop starts.
+                        if let Err(error) = drag.run()
+                            && let Some(app) = weak.upgrade()
+                        {
+                            notify(&app, format!("Windows could not complete the file drag. {error}"));
+                        }
+                    });
+                }
                 if app.get_connected() {
                     let mut state = timer_state.borrow_mut();
                     state.flush_pointer()?;
