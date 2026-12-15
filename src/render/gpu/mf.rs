@@ -32,7 +32,12 @@ use crate::{
 use super::nvdec::Frame;
 
 unsafe extern "C" {
-    fn nhg_converter_new(device: *mut c_void, error: *mut c_char, capacity: usize) -> *mut c_void;
+    fn nhg_converter_new(
+        device: *mut c_void,
+        nv12: i32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
     fn nhg_converter_free(converter: *mut c_void);
     fn nhg_converter_frame(
         converter: *mut c_void,
@@ -103,6 +108,7 @@ pub struct Decoder {
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
     size: Extent,
+    pub(super) main_420: bool,
     full_range: bool,
     verified: bool,
     _runtime: Runtime,
@@ -110,6 +116,10 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(adapter_index: u32, size: Extent) -> Result<Self> {
+        Self::open(adapter_index, size, false)
+    }
+
+    pub(super) fn open(adapter_index: u32, size: Extent, main_420: bool) -> Result<Self> {
         let runtime = Runtime::new()?;
         let (transform, activation, manager, device, converter) = (|| -> Result<_> {
             unsafe {
@@ -133,6 +143,7 @@ impl Decoder {
                 let mut error = [0; 512];
                 let converter = NonNull::new(nhg_converter_new(
                     device.as_raw(),
+                    i32::from(main_420),
                     error.as_mut_ptr(),
                     error.len(),
                 ))
@@ -210,9 +221,16 @@ impl Decoder {
                 input
                     .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                     .map_err(native)?;
-                input.SetUINT32(&MF_MT_MPEG2_PROFILE, 4).map_err(native)?;
+                // HEVC Main (1) or Range Extensions (4).
+                input
+                    .SetUINT32(&MF_MT_MPEG2_PROFILE, if main_420 { 1 } else { 4 })
+                    .map_err(native)?;
                 transform.SetInputType(0, &input, 0).map_err(native)?;
-                let output = transform.GetOutputAvailableType(0, 0).map_err(native)?;
+                let output = if main_420 {
+                    Self::output_type(&transform, true)?
+                } else {
+                    transform.GetOutputAvailableType(0, 0).map_err(native)?
+                };
                 transform.SetOutputType(0, &output, 0).map_err(native)?;
                 if let Ok(attributes) = transform.GetOutputStreamAttributes(0) {
                     let _ = attributes.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, 6);
@@ -233,6 +251,7 @@ impl Decoder {
             _manager: manager,
             _device: device,
             size,
+            main_420,
             full_range: true,
             verified: false,
             _runtime: runtime,
@@ -282,32 +301,40 @@ impl Decoder {
         Ok(())
     }
 
-    unsafe fn negotiate_output(&mut self) -> Result<()> {
+    fn output_type(transform: &IMFTransform, main_420: bool) -> Result<IMFMediaType> {
+        let expected = if main_420 {
+            MFVideoFormat_NV12
+        } else {
+            MFVideoFormat_AYUV
+        };
         unsafe {
             for index in 0..64 {
-                let output = match self.transform.GetOutputAvailableType(0, index) {
+                let output = match transform.GetOutputAvailableType(0, index) {
                     Ok(output) => output,
                     Err(_) => break,
                 };
-                if output.GetGUID(&MF_MT_SUBTYPE).map_err(native)? != MFVideoFormat_AYUV {
-                    continue;
+                if output.GetGUID(&MF_MT_SUBTYPE).map_err(native)? == expected {
+                    return Ok(output);
                 }
-                self.transform
-                    .SetOutputType(0, &output, 0)
-                    .map_err(native)?;
-                let dimensions = output.GetUINT64(&MF_MT_FRAME_SIZE).map_err(native)?;
-                self.size = Extent::new((dimensions >> 32) as u32, dimensions as u32)?;
-                self.full_range = output
-                    .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
-                    .unwrap_or(MFNominalRange_0_255.0 as u32)
-                    == MFNominalRange_0_255.0 as u32;
-                self.verified = true;
-                return Ok(());
             }
         }
-        Err(Error::Display(
-            "The Windows HEVC decoder cannot preserve 8-bit 4:4:4 output on this adapter".into(),
-        ))
+        let format = if main_420 { "4:2:0 NV12" } else { "4:4:4 AYUV" };
+        Err(Error::Display(format!(
+            "The Windows HEVC decoder cannot provide 8-bit {format} output on this adapter"
+        )))
+    }
+
+    fn verify_output(&mut self, output: &IMFMediaType) -> Result<()> {
+        unsafe {
+            let dimensions = output.GetUINT64(&MF_MT_FRAME_SIZE).map_err(native)?;
+            self.size = Extent::new((dimensions >> 32) as u32, dimensions as u32)?;
+            self.full_range = output
+                .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
+                .unwrap_or(MFNominalRange_0_255.0 as u32)
+                == MFNominalRange_0_255.0 as u32;
+            self.verified = true;
+        }
+        Ok(())
     }
 
     fn output(&mut self) -> Result<Vec<Arc<Frame>>> {
@@ -324,18 +351,30 @@ impl Decoder {
             match result {
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(frames),
                 Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    let media_type = Self::output_type(&self.transform, self.main_420)?;
                     unsafe {
-                        self.negotiate_output()?;
+                        self.transform
+                            .SetOutputType(0, &media_type, 0)
+                            .map_err(native)?;
                     }
+                    self.verify_output(&media_type)?;
                     continue;
                 }
                 Err(error) => return Err(native(error)),
                 Ok(()) => (),
             }
             if !self.verified {
-                return Err(Error::Display(
-                    "The hardware decoder did not verify 4:4:4 output".into(),
-                ));
+                // Main can produce the requested NV12 format without a stream-change event.
+                let current = unsafe { self.transform.GetOutputCurrentType(0) }.map_err(native)?;
+                if !self.main_420
+                    || unsafe { current.GetGUID(&MF_MT_SUBTYPE) }.map_err(native)?
+                        != MFVideoFormat_NV12
+                {
+                    return Err(Error::Display(
+                        "The hardware decoder did not verify its output format".into(),
+                    ));
+                }
+                self.verify_output(&current)?;
             }
             let sample = sample.ok_or_else(|| {
                 Error::Display("The hardware decoder returned no video surface".into())
@@ -386,6 +425,41 @@ impl Drop for Decoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a Windows HEVC decoder and an NV12-capable GPU"]
+    fn main_420_gpu_pixels_and_recovery() {
+        let size = crate::geometry::Extent::new(2560, 1440).unwrap();
+        let (mut decoder, adapter) = super::super::Decoder::main_420(size).unwrap();
+        let sample =
+            include_bytes!("../../../crates/native-hevc/tests/data/quadrants420_1440p.hevc");
+        let mut software = native_hevc::Decoder::new().unwrap();
+        let reference = software.push(sample, 0).unwrap().remove(0);
+        for timestamp in [0, 166_667] {
+            let frames = decoder.push(sample, timestamp).unwrap();
+            assert_eq!(
+                frames.len(),
+                1,
+                "an independently decodable frame should display immediately"
+            );
+            let frame = &frames[0];
+            assert_eq!(frame.size, size);
+            let rgba = frame.read_rgba().unwrap();
+            for (x, y) in [(100, 100), (1800, 100), (100, 1200), (1800, 1200)] {
+                let i = (y * 2560 + x) * 4;
+                for channel in i..i + 4 {
+                    assert!(
+                        rgba[channel].abs_diff(reference.rgba[channel]) <= 2,
+                        "pixel at {x},{y}: GPU {:?}, CPU {:?}",
+                        &rgba[i..i + 4],
+                        &reference.rgba[i..i + 4]
+                    );
+                }
+            }
+            decoder.reset().unwrap();
+        }
+        println!("{adapter}: 2560x1440 decoder-bound NV12, pixels and reset verified");
+    }
+
     #[test]
     #[ignore = "manual integrated GPU decode and pixel-conformance check"]
     fn integrated_gpu_preserves_real_444_pixels_and_recovery() {

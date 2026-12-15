@@ -155,6 +155,7 @@ pub struct Client {
     configuration: Zeroizing<Vec<u8>>,
     receiver: Srtp,
     feedback: Srtcp,
+    audio_feedback: Option<Srtcp>,
     heartbeat: SrtpSender,
     decoder: native_hevc::Decoder,
     hardware: Option<crate::render::gpu::Decoder>,
@@ -293,18 +294,37 @@ impl Client {
                 None
             }
         };
-        let offers = Offers::new(converter.is_some(), settings.hevc_bitrate_bps)?;
+        let hevc_420 = settings.hevc_420;
+        let offers = if hevc_420 {
+            Offers::hevc_420(converter.is_some(), settings.hevc_bitrate_bps)?
+        } else {
+            Offers::new(converter.is_some(), settings.hevc_bitrate_bps)?
+        };
         let configuration = offers.configuration(sixty_fps)?;
-        scope.critical("media.hevc.offer.requested",Level::Info,json!({"media.codec.name":"hevc","media.tiles_per_frame":1,"media.requested_fps":if sixty_fps{60}else{30},"media.bitrate.requested_bps":settings.hevc_bitrate_bps}))?;
+        scope.critical("media.hevc.offer.requested",Level::Info,json!({"media.codec.name":"hevc","media.tiles_per_frame":1,"media.chroma.requested":if hevc_420 {"4:2:0"} else {"4:4:4"},"media.requested_fps":if sixty_fps{60}else{30},"media.bitrate.requested_bps":settings.hevc_bitrate_bps}))?;
         let mut early = VecDeque::new();
         let mut early_bytes = 0;
         let mut buffer = [0; 65_536];
         let mut last_punch = Instant::now() - Duration::from_secs(1);
+        let mut last_startup_report = last_punch;
+        let mut feedback = Srtcp::new(&offers.video_send);
+        let mut audio_feedback = hevc_420.then(|| Srtcp::new(&offers.audio_send));
         let (canvas, layout) = control::wait_canvas(&mut channel, &configuration, || {
             if last_punch.elapsed() >= Duration::from_millis(100) {
                 send_udp(&control_socket, control_peer, &[0], &counters)?;
                 send_udp(&video_socket, video_peer, &[0], &counters)?;
                 last_punch = Instant::now();
+            }
+            if let Some(audio_feedback) = &mut audio_feedback
+                && last_startup_report.elapsed() >= Duration::from_secs(1)
+            {
+                let rr = audio_feedback.protect(&rtp::report(offers.audio_ssrc, None))?;
+                send_udp(&control_socket, control_peer, &rr, &counters)?;
+                let mut report = rtp::sender_report(offers.video_ssrc)?;
+                report.extend_from_slice(&rtp::report(offers.video_ssrc, None));
+                let rr = feedback.protect(&report)?;
+                send_udp(&video_socket, video_peer, &rr, &counters)?;
+                last_startup_report = Instant::now();
             }
             for _ in 0..256 {
                 match video_socket.recv_from(&mut buffer) {
@@ -331,24 +351,24 @@ impl Client {
         }
         let (scaled, backing) = layout.unwrap_or((info.size, canvas));
         channel.send(&control::refresh(backing))?;
-        scope.critical(
-            "media.hevc.transport.ready",
-            Level::Info,
-            json!({
-                "media.codec.requested":"hevc","media.transport":"srtp","network.encrypted":true,
-                "media.security.profile":"AES_CM_256_HMAC_SHA1_80","media.tiles.requested":1,
-                "media.width":canvas.width,"media.height":canvas.height,
-                "media.requested_fps":if sixty_fps {60} else {30},
-                "server.video.port":video_port,"server.control.port":peer.port(),
-                "media.decoder":"libde265","media.curtain":false,
-            }),
-        )?;
         let receiver = Srtp::new(&offers.video_receive);
-        let feedback = Srtcp::new(&offers.video_send);
         let heartbeat = SrtpSender::new(&offers.audio_send, offers.audio_ssrc);
         let decoder = native_hevc::Decoder::new().map_err(failed)?;
         let mut hardware = None;
-        if prefer_hardware && crate::render::gpu::hardware_enabled()? {
+        let hardware_enabled = prefer_hardware && crate::render::gpu::hardware_enabled()?;
+        if hevc_420 && hardware_enabled {
+            match crate::render::gpu::Decoder::main_420(canvas) {
+                Ok((decoder, name)) => {
+                    scope.event("media.hevc.hardware.selected", Level::Info,
+                        json!({"media.decoder":"media_foundation","media.chroma":"4:2:0","gpu.adapter.name":name}))?;
+                    hardware = Some(decoder);
+                }
+                Err(error) => scope.event(
+                    "media.hevc.hardware.unavailable", Level::Info,
+                    json!({"media.decoder":"media_foundation","media.chroma":"4:2:0","error.message":error.to_string()}),
+                )?,
+            }
+        } else if hardware_enabled {
             match crate::render::gpu::candidates() {
                 Ok(candidates) => {
                     for candidate in candidates {
@@ -371,6 +391,18 @@ impl Client {
                 )?,
             }
         }
+        scope.critical(
+            "media.hevc.transport.ready",
+            Level::Info,
+            json!({
+                "media.codec.requested":"hevc","media.transport":"srtp","network.encrypted":true,
+                "media.security.profile":"AES_CM_256_HMAC_SHA1_80","media.tiles.requested":1,
+                "media.width":canvas.width,"media.height":canvas.height,
+                "media.requested_fps":if sixty_fps {60} else {30},
+                "server.video.port":video_port,"server.control.port":peer.port(),
+                "media.decoder":hardware.as_ref().map_or("libde265", |decoder| decoder.name()),"media.curtain":false,
+            }),
+        )?;
         let now = Instant::now();
         let mut client = Self {
             info,
@@ -387,10 +419,15 @@ impl Client {
             configuration,
             receiver,
             feedback,
+            audio_feedback,
             heartbeat,
             decoder,
             hardware,
-            assembler: Assembler::new(),
+            assembler: if hevc_420 {
+                Assembler::without_donl()
+            } else {
+                Assembler::new()
+            },
             counters,
             scope,
             scaled,
@@ -505,6 +542,7 @@ impl Client {
                 settings.validate()?;
                 if !settings.encoding.is_hevc()
                     || settings.encoding.fps_ceiling() != self.fps_ceiling
+                    || settings.hevc_420 != self.offers.hevc_420
                     || settings.hevc_bitrate_bps != self.hevc_bitrate_bps
                 {
                     return Err(failed(
@@ -577,7 +615,7 @@ impl Client {
             let hevc_kind = (first >> 1) & 63;
             let avc_kind = first & 31;
             if *first == 0x92 || (hevc_kind > 49 && matches!(avc_kind, 5 | 7 | 8 | 28)) {
-                if self.decoded != 0 || self.alternate_bank {
+                if self.offers.hevc_420 || self.decoded != 0 || self.alternate_bank {
                     return Err(failed(
                         "the Mac selected H.264 instead of the required HEVC stream",
                     ));
@@ -590,6 +628,17 @@ impl Client {
             if packet.ssrc == selected {
                 self.highest = self.highest.max(packet.index);
                 self.assembler.push(packet, now)?;
+            } else if self.offers.hevc_420
+                && packet
+                    .payload
+                    .first()
+                    .is_some_and(|byte| matches!((byte >> 1) & 63, 32..=34 | 48))
+            {
+                self.selected = Some(packet.ssrc);
+                self.highest = packet.index;
+                self.assembler.reset();
+                self.assembler.push(packet, now)?;
+                self.recovery("HEVC 4:2:0 encoder restarted")?;
             } else if self.last_frame.elapsed() > Duration::from_secs(2) {
                 self.selected = None;
                 self.selection_at = now + Duration::from_millis(400);
@@ -640,7 +689,13 @@ impl Client {
     fn decode_video(&mut self, unit: &rtp::Unit) -> Result<Vec<Frame>> {
         if let Some(hardware) = self.hardware.as_mut() {
             match hardware.push(&unit.annex_b, unit.timestamp) {
-                Ok(frames) => return Ok(frames.into_iter().map(Frame::Gpu).collect()),
+                Ok(frames) => {
+                    if self.decoded == 0 && !frames.is_empty() && self.offers.hevc_420 {
+                        self.scope.event("media.hevc.hardware.confirmed", Level::Info,
+                            json!({"media.decoder":"media_foundation","media.chroma":"4:2:0","media.surface":"nv12"}))?;
+                    }
+                    return Ok(frames.into_iter().map(Frame::Gpu).collect());
+                }
                 Err(error) => {
                     self.scope.event(
                         "media.hevc.hardware.fallback",
@@ -817,15 +872,24 @@ impl Client {
                 self.selected.map(|ssrc| (ssrc, self.highest)),
             ));
             let protected = self.feedback.protect(&report)?;
-            send_udp(
-                &self.control_socket,
-                self.control_peer,
-                &protected,
-                &self.counters,
-            )?;
-            let heartbeat = self
-                .heartbeat
-                .heartbeat((self.started.elapsed().as_millis() as u32).wrapping_mul(90))?;
+            let heartbeat = if let Some(audio_feedback) = &mut self.audio_feedback {
+                send_udp(
+                    &self.video_socket,
+                    self.video_peer,
+                    &protected,
+                    &self.counters,
+                )?;
+                audio_feedback.protect(&rtp::report(self.offers.audio_ssrc, None))?
+            } else {
+                send_udp(
+                    &self.control_socket,
+                    self.control_peer,
+                    &protected,
+                    &self.counters,
+                )?;
+                self.heartbeat
+                    .heartbeat((self.started.elapsed().as_millis() as u32).wrapping_mul(90))?
+            };
             send_udp(
                 &self.control_socket,
                 self.control_peer,

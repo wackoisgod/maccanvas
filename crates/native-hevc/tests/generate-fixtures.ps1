@@ -11,7 +11,8 @@ $fixtures = @(
     @{ Name = 'pattern444'; Width = 64; Height = 48; Frames = 1; Shift = 0; BFrames = 0; Range = 'full' },
     @{ Name = 'pattern420'; Width = 64; Height = 48; Frames = 7; Shift = 1; BFrames = 2; Range = 'full' },
     @{ Name = 'cropped420'; Width = 62; Height = 46; Frames = 1; Shift = 1; BFrames = 0; Range = 'limited' },
-    @{ Name = 'quadrants444_4k'; Width = 3840; Height = 2160; Frames = 1; Shift = 0; BFrames = 0; Range = 'full'; Quadrants = $true }
+    @{ Name = 'quadrants444_4k'; Width = 3840; Height = 2160; Frames = 1; Shift = 0; BFrames = 0; Range = 'full'; Quadrants = $true },
+    @{ Name = 'quadrants420_1440p'; Width = 2560; Height = 1440; Frames = 1; Shift = 1; BFrames = 0; Range = 'full'; Quadrants = $true }
 )
 
 foreach ($fixture in $fixtures) {
@@ -26,11 +27,13 @@ foreach ($fixture in $fixtures) {
                     $topRight = @(182, 30, 12)
                     $bottomLeft = @(18, 255, 116)
                     $bottomRight = @(255, 128, 128)
-                    $half = $fixture.Width / 2
+                    $shift = if ($channel -eq 0) { 0 } else { $fixture.Shift }
+                    $half = ($fixture.Width -shr $shift) / 2
+                    $height = $fixture.Height -shr $shift
                     $upperRow = [byte[]]((@($topLeft[$channel]) * $half) + (@($topRight[$channel]) * $half))
                     $lowerRow = [byte[]]((@($bottomLeft[$channel]) * $half) + (@($bottomRight[$channel]) * $half))
-                    for ($row = 0; $row -lt $fixture.Height; $row++) {
-                        $pixels = if ($row -lt $fixture.Height / 2) { $upperRow } else { $lowerRow }
+                    for ($row = 0; $row -lt $height; $row++) {
+                        $pixels = if ($row -lt $height / 2) { $upperRow } else { $lowerRow }
                         $stream.Write($pixels, 0, $pixels.Length)
                     }
                     continue
@@ -61,7 +64,11 @@ foreach ($fixture in $fixtures) {
     $format = if ($fixture.Shift -eq 0) { 'yuv444p' } else { 'yuv420p' }
     $profile = if ($fixture.Shift -eq 0) { 'main444-8' } else { 'main' }
     $parameters = 'lossless=1:colorprim=bt709:transfer=bt709:colormatrix=bt709:repeat-headers=1:aud=1:info=0:pools=none:wpp=0:frame-threads=1:log-level=error:b-adapt=0:open-gop=0'
-    $keyint = if ($fixture.Quadrants) { 1 } else { 30 }
+    $keyint = if ($fixture.Quadrants -and $fixture.Shift -eq 0) { 1 } else { 30 }
+    if ($fixture.Name -eq 'quadrants420_1440p') {
+        # Lossless coding signals Range Extensions instead of the hardware Main profile.
+        $parameters = $parameters.Replace('lossless=1', 'crf=12')
+    }
     $parameters += ":keyint=${keyint}:range=$($fixture.Range):bframes=$($fixture.BFrames)"
     try {
         & $Ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pixel_format $format `

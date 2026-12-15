@@ -151,6 +151,7 @@ Texture2D<float> luma : register(t0);
 Texture2D<float> blue : register(t1);
 Texture2D<float> red : register(t2);
 Texture2D<float4> packed : register(t3);
+Texture2D<float2> chroma : register(t4);
 SamplerState sample_state : register(s0);
 cbuffer Conversion : register(b0) { float4 factors; };
 struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD0; };
@@ -175,6 +176,13 @@ float4 pixel_ayuv(Vertex input) : SV_Target {
   float3 rgb = float3(y + 1.5748 * cr, y - 0.1873242729306488 * cb - 0.4681242729306488 * cr, y + 1.8556 * cb);
   return float4(saturate(rgb / 255), 1);
 }
+float4 pixel_nv12(Vertex input) : SV_Target {
+  int2 coordinates = int2(input.position.xy);
+  float y = (luma.Load(int3(coordinates, 0)) * 255 - factors.x) * factors.y;
+  float2 uv = (chroma.Load(int3(coordinates / 2, 0)) * 255 - 128) * factors.z;
+  float3 rgb = float3(y + 1.5748 * uv.y, y - 0.1873242729306488 * uv.x - 0.4681242729306488 * uv.y, y + 1.8556 * uv.x);
+  return float4(saturate(rgb / 255), 1);
+}
 )";
 
 struct Converter {
@@ -182,14 +190,16 @@ struct Converter {
   ComPtr<ID3D11DeviceContext> context;
   ComPtr<ID3D11Texture2D> input;
   ComPtr<ID3D11ShaderResourceView> view;
+  ComPtr<ID3D11ShaderResourceView> view_uv;
   ComPtr<ID3D11VertexShader> vertex;
   ComPtr<ID3D11PixelShader> pixel;
   ComPtr<ID3D11Buffer> constants;
   std::vector<std::shared_ptr<Output>> pool;
+  DXGI_FORMAT format;
   uint32_t width = 0;
   uint32_t height = 0;
 
-  explicit Converter(ID3D11Device* supplied) : device(supplied) {
+  Converter(ID3D11Device* supplied, bool nv12) : device(supplied), format(nv12 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_AYUV) {
     if (!device) throw std::runtime_error("D3D11 conversion requires a device");
     device->GetImmediateContext(&context);
     ComPtr<ID3D10Multithread> protection;
@@ -201,14 +211,14 @@ struct Converter {
     checked(D3DCompile(shader_source, std::strlen(shader_source), nullptr, nullptr, nullptr,
                        "vertex", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vertex_code, &errors), "Compile D3D11 vertex shader");
     checked(D3DCompile(shader_source, std::strlen(shader_source), nullptr, nullptr, nullptr,
-                       "pixel_ayuv", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pixel_code, &errors), "Compile AYUV conversion shader");
+                       nv12 ? "pixel_nv12" : "pixel_ayuv", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &pixel_code, &errors), "Compile D3D11 conversion shader");
     checked(device->CreateVertexShader(vertex_code->GetBufferPointer(), vertex_code->GetBufferSize(), nullptr, &vertex), "CreateVertexShader");
     checked(device->CreatePixelShader(pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(), nullptr, &pixel), "CreatePixelShader");
     D3D11_BUFFER_DESC buffer{};
     buffer.ByteWidth = 16;
     buffer.Usage = D3D11_USAGE_DEFAULT;
     buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    checked(device->CreateBuffer(&buffer, nullptr, &constants), "CreateBuffer(AYUV conversion)");
+    checked(device->CreateBuffer(&buffer, nullptr, &constants), "CreateBuffer(D3D11 conversion)");
   }
 
   std::unique_ptr<Frame> convert(ID3D11Texture2D* source, uint32_t subresource,
@@ -220,14 +230,17 @@ struct Converter {
     }
     D3D11_TEXTURE2D_DESC source_description{};
     source->GetDesc(&source_description);
-    if (source_description.Format != DXGI_FORMAT_AYUV || !(source_description.BindFlags & D3D11_BIND_DECODER) ||
+    const bool nv12 = format == DXGI_FORMAT_NV12;
+    if (source_description.Format != format || !(source_description.BindFlags & D3D11_BIND_DECODER) ||
         source_description.Width < visible_width || source_description.Height < visible_height ||
+        (nv12 && ((visible_width | visible_height) & 1)) ||
         subresource >= source_description.MipLevels * source_description.ArraySize) {
-      throw std::runtime_error("D3D11 output is not a hardware decoder-bound 4:4:4 AYUV surface");
+      throw std::runtime_error("D3D11 output does not match the negotiated hardware surface format or dimensions");
     }
     if (!input || width != visible_width || height != visible_height) {
       input.Reset();
       view.Reset();
+      view_uv.Reset();
       pool.clear();
       width = visible_width;
       height = visible_height;
@@ -235,15 +248,19 @@ struct Converter {
       description.Width = width;
       description.Height = height;
       description.MipLevels = description.ArraySize = description.SampleDesc.Count = 1;
-      description.Format = DXGI_FORMAT_AYUV;
+      description.Format = format;
       description.Usage = D3D11_USAGE_DEFAULT;
       description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-      checked(device->CreateTexture2D(&description, nullptr, &input), "CreateTexture2D(AYUV conversion)");
+      checked(device->CreateTexture2D(&description, nullptr, &input), "CreateTexture2D(D3D11 conversion)");
       D3D11_SHADER_RESOURCE_VIEW_DESC resource{};
-      resource.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      resource.Format = nv12 ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
       resource.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
       resource.Texture2D.MipLevels = 1;
-      checked(device->CreateShaderResourceView(input.Get(), &resource, &view), "CreateShaderResourceView(AYUV)");
+      checked(device->CreateShaderResourceView(input.Get(), &resource, &view), "CreateShaderResourceView(D3D11 luma or packed)");
+      if (nv12) {
+        resource.Format = DXGI_FORMAT_R8G8_UNORM;
+        checked(device->CreateShaderResourceView(input.Get(), &resource, &view_uv), "CreateShaderResourceView(NV12 chroma)");
+      }
     }
     std::shared_ptr<Output> output;
     for (auto& candidate : pool) {
@@ -278,11 +295,13 @@ struct Converter {
     context->VSSetShader(vertex.Get(), nullptr, 0);
     context->PSSetShader(pixel.Get(), nullptr, 0);
     context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
-    auto* resource = view.Get();
-    context->PSSetShaderResources(3, 1, &resource);
+    ID3D11ShaderResourceView* resources[5]{};
+    resources[nv12 ? 0 : 3] = view.Get();
+    resources[4] = view_uv.Get();
+    context->PSSetShaderResources(0, 5, resources);
     context->Draw(3, 0);
-    resource = nullptr;
-    context->PSSetShaderResources(3, 1, &resource);
+    ID3D11ShaderResourceView* empty[5]{};
+    context->PSSetShaderResources(0, 5, empty);
     context->OMSetRenderTargets(0, nullptr, nullptr);
     context->Flush();
     auto frame = std::make_unique<Frame>();
@@ -611,8 +630,8 @@ struct Decoder {
 }
 
 extern "C" {
-void* nhg_converter_new(void* device, char* error, size_t capacity) noexcept {
-  try { return new Converter(static_cast<ID3D11Device*>(device)); }
+void* nhg_converter_new(void* device, int nv12, char* error, size_t capacity) noexcept {
+  try { return new Converter(static_cast<ID3D11Device*>(device), nv12 != 0); }
   catch (const std::exception& failure) { message(error, capacity, failure.what()); }
   catch (...) { message(error, capacity, "Cannot initialize D3D11 color conversion"); }
   return nullptr;

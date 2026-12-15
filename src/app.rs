@@ -879,6 +879,7 @@ fn stream_form(app: &App, settings: StreamSettings) {
     app.set_jpeg_quality(f32::from(settings.jpeg_quality));
     app.set_manual_bandwidth(settings.target_kbps != 0);
     app.set_manual_hevc_bitrate(settings.hevc_bitrate_bps != 0);
+    app.set_hevc_420(settings.hevc_420);
     app.set_hevc_mbps(
         if settings.hevc_bitrate_bps == 0 {
             "60".to_owned()
@@ -928,6 +929,7 @@ fn read_stream_form(app: &App) -> Result<StreamSettings> {
         compression: app.get_compression_level().round() as u8,
         jpeg_quality: app.get_jpeg_quality().round() as u8,
         target_kbps,
+        hevc_420: encoding.is_hevc() && app.get_hevc_420(),
         hevc_bitrate_bps: if encoding.is_hevc() && app.get_manual_hevc_bitrate() {
             parse_hevc_bitrate_mbps(&app.get_hevc_mbps())?
         } else {
@@ -2343,6 +2345,7 @@ pub fn run(
                         if let Some(decoder) = match counters.decoder.load(Ordering::Relaxed) {
                             1 => Some("NVIDIA NVDEC"),
                             2 => Some("D3D11"),
+                            3 => Some("D3D11 4:2:0"),
                             _ => None,
                         } {
                             format!("{} | {decoder}", encoding_name(counters.encoding.load(Ordering::Relaxed))).into()

@@ -130,6 +130,8 @@ pub struct StreamSettings {
     pub target_kbps: u32,
     pub hevc_bitrate_bps: u32,
     pub max_fps: u16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hevc_420: bool,
 }
 
 impl Default for StreamSettings {
@@ -141,6 +143,7 @@ impl Default for StreamSettings {
             target_kbps: 0,
             hevc_bitrate_bps: 0,
             max_fps: 60,
+            hevc_420: false,
         }
     }
 }
@@ -148,7 +151,9 @@ impl Default for StreamSettings {
 impl StreamSettings {
     pub fn requires_reconnect(self, next: Self) -> bool {
         self.encoding.requires_reconnect(next.encoding)
-            || (self.encoding.is_hevc() && self.hevc_bitrate_bps != next.hevc_bitrate_bps)
+            || (self.encoding.is_hevc()
+                && (self.hevc_bitrate_bps != next.hevc_bitrate_bps
+                    || self.hevc_420 != next.hevc_420))
     }
 
     pub fn validate_authentication(self, authentication: crate::profiles::AuthMode) -> Result<()> {
@@ -162,6 +167,11 @@ impl StreamSettings {
     }
 
     pub fn validate(self) -> Result<()> {
+        if self.hevc_420 && !self.encoding.is_hevc() {
+            return Err(Error::Configuration(
+                "4:2:0 requires a High Performance session".into(),
+            ));
+        }
         if self.encoding.is_hevc() && self.target_kbps != 0 {
             return Err(Error::Configuration(
                 "Use the HEVC bitrate ceiling instead of the VNC request-bandwidth target".into(),
@@ -483,6 +493,27 @@ mod tests {
             .is_err()
         );
         assert!(Encoding::from_index(-1).is_err());
+    }
+
+    #[test]
+    fn hevc_420_is_opt_in_and_changes_the_negotiated_stream() {
+        let standard: StreamSettings = serde_json::from_str("{}").unwrap();
+        assert!(!standard.hevc_420);
+        let main = StreamSettings {
+            hevc_420: true,
+            ..standard
+        };
+        assert!(standard.requires_reconnect(main));
+        assert!(main.requires_reconnect(standard));
+        assert!(main.validate().is_ok());
+        assert!(
+            StreamSettings {
+                encoding: Encoding::Auto,
+                ..main
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]

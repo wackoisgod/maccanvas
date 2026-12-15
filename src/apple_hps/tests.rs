@@ -105,13 +105,15 @@ fn nals(data: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
-fn media_payloads() -> Vec<Vec<u8>> {
+fn media_payloads(sample: &[u8], with_donl: bool) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    for (don, nal) in nals(SAMPLE).into_iter().enumerate() {
+    for (don, nal) in nals(sample).into_iter().enumerate() {
         assert!(nal.len() >= 2);
         if nal.len() < 1000 {
             let mut payload = nal[..2].to_vec();
-            payload.extend_from_slice(&(don as u16).to_be_bytes());
+            if with_donl {
+                payload.extend_from_slice(&(don as u16).to_be_bytes());
+            }
             payload.extend_from_slice(&nal[2..]);
             out.push(payload);
         } else {
@@ -124,13 +126,41 @@ fn media_payloads() -> Vec<Vec<u8>> {
                         | if index == 0 { 128 } else { 0 }
                         | if index + 1 == chunks.len() { 64 } else { 0 },
                 ];
-                payload.extend_from_slice(&(don as u16).to_be_bytes());
+                if with_donl {
+                    payload.extend_from_slice(&(don as u16).to_be_bytes());
+                }
                 payload.extend_from_slice(chunk);
                 out.push(payload);
             }
         }
     }
     out
+}
+
+#[test]
+fn encrypted_main_420_reassembles_for_software_fallback() {
+    let sample = include_bytes!("../../crates/native-hevc/tests/data/quadrants420_1440p.hevc");
+    let payloads = media_payloads(sample, false);
+    let key = [17; 46];
+    let mut sender = SrtpSender::new(&key, 0x1234);
+    let mut receiver = super::crypto::Srtp::new(&key);
+    let mut assembler = super::rtp::Assembler::without_donl();
+    let now = Instant::now();
+    for (index, payload) in payloads.iter().enumerate() {
+        let packet = sender
+            .packet(payload, 90000, 100, index + 1 == payloads.len())
+            .unwrap();
+        assembler
+            .push(receiver.receive(&packet).unwrap().unwrap(), now)
+            .unwrap();
+    }
+    let units = assembler.ready(now + Duration::from_millis(5)).unwrap();
+    assert_eq!(units.len(), 1);
+    assert!(units[0].random_access);
+    let mut decoder = native_hevc::Decoder::new().unwrap();
+    let frames = decoder.push(&units[0].annex_b, units[0].timestamp).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!((frames[0].width, frames[0].height), (2560, 1440));
 }
 
 fn media_answer() -> Vec<u8> {
@@ -340,7 +370,7 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_fil
         socket
             .write_all(&cipher.encrypt(&media_answer()).unwrap())
             .unwrap();
-        let payloads = media_payloads();
+        let payloads = media_payloads(SAMPLE, true);
         let mut encryption = SrtpSender::new(&media_key, 0x1234);
         for (index, payload) in payloads.iter().enumerate() {
             let wire = encryption

@@ -106,6 +106,17 @@ can exceed the average, and the Mac may clamp or reject unsupported rates.
 
 ### Client graphics support
 
+In High Performance mode, enable **Prefer HEVC 4:2:0 for hardware decoding**
+in **Quality** and apply to reconnect. This requests an 8-bit HEVC Main stream
+from the Mac. It can reduce decoding time on GPUs that support 4:2:0 but lack
+4:4:4 acceleration. Colored text may look softer. Leave it off for the original
+4:4:4 negotiation.
+
+The 4:2:0 path uses the Windows HEVC decoder through Media Foundation on the
+Windows-selected GPU. The status bar shows **D3D11 4:2:0** when decoder-bound
+NV12 frames are available. If Windows lacks a compatible decoder, the bundled
+software decoder handles the 4:2:0 stream. No extra DLLs are distributed.
+
 | Client GPU | HEVC 4:4:4 decoding | Requirements and verification |
 | --- | --- | --- |
 | Windows-selected NVIDIA GPU | NVDEC preferred; same-adapter D3D11 fallback | Compatible 8-bit 4:4:4 driver; verified on an RTX 4090 Laptop GPU. No CUDA toolkit required. |
@@ -120,8 +131,8 @@ discrete GPU or preferring a GPU vendor. Change the application's preference in
 saving, or High performance), then restart MacCanvas. Both hardware backends use
 that adapter; if it cannot decode the stream, the bundled software decoder is
 used instead of silently switching to another GPU.
-Hardware decoding is selected only when the adapter supports the stream format, and D3D11
-output must remain decoder-bound AYUV 4:4:4 rather than silently dropping chroma.
+Hardware decoding is selected only when the adapter supports the stream format.
+Standard 4:4:4 sessions require decoder-bound AYUV output to preserve chroma.
 HEVC60 is a ceiling, not a 60 FPS guarantee: older GPUs/CPUs, 4K, and slower links
 may benefit from the HEVC30 preset. Run `--video-info` to inspect the installed
 adapters and decoder components; actual stream negotiation can still fall back.

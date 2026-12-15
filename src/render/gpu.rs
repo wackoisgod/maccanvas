@@ -207,6 +207,22 @@ pub enum Decoder {
 }
 
 impl Decoder {
+    pub(crate) fn main_420(size: Extent) -> Result<(Self, String)> {
+        let preferred = windows_adapter_luid()?;
+        let adapter = adapters()?
+            .into_iter()
+            .find(|adapter| {
+                adapter.luid == preferred && adapter.hevc_420 && adapter.error.is_none()
+            })
+            .ok_or_else(|| {
+                Error::Display(
+                    "The Windows-selected GPU does not support HEVC Main NV12 decoding".into(),
+                )
+            })?;
+        let decoder = mf::Decoder::open(adapter.index, size, true)?;
+        Ok((Self::D3d11(decoder), adapter.name))
+    }
+
     pub fn new(candidate: &Candidate, size: Extent) -> Result<Self> {
         match candidate.backend {
             Backend::Nvdec => nvdec::Decoder::new(candidate.index).map(Self::Nvdec),
@@ -232,9 +248,17 @@ impl Decoder {
         }
     }
 
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Nvdec(_) => "nvdec",
+            Self::D3d11(_) => "media_foundation",
+        }
+    }
+
     pub fn counter(&self) -> i32 {
         match self {
             Self::Nvdec(_) => 1,
+            Self::D3d11(decoder) if decoder.main_420 => 3,
             Self::D3d11(_) => 2,
         }
     }
@@ -254,7 +278,15 @@ pub fn report() -> Result<serde_json::Value> {
             })
         })
         .collect::<Vec<_>>();
+    let main = Decoder::main_420(Extent::new(1920, 1080)?);
+    let main = match main {
+        Ok((_, name)) => {
+            serde_json::json!({"available":true,"adapter":name,"stream_verification_required":true})
+        }
+        Err(error) => serde_json::json!({"available":false,"error":error.to_string()}),
+    };
     Ok(serde_json::json!({
+        "media_foundation_hevc_420":main,
         "hardware_enabled":hardware_enabled()?,"software_decoder":"libde265",
         "selection_policy":if matches!(requested.as_deref(), None | Some("auto")) {"windows"} else {"explicit_decoder_override"},
         "adapters":adapters,"hardware_decoders":hardware,
