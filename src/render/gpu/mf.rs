@@ -95,6 +95,44 @@ impl Drop for Runtime {
 
 struct Converter(NonNull<c_void>);
 
+fn visible_size(coded: Extent, area: MFVideoArea) -> Result<Extent> {
+    let visible = Extent::new(area.Area.cx as u32, area.Area.cy as u32)?;
+    // The converter copies a rectangle from the top left of the decoder surface.
+    if area.OffsetX != MFOffset::default()
+        || area.OffsetY != MFOffset::default()
+        || visible.width > coded.width
+        || visible.height > coded.height
+        || (visible.width | visible.height) & 1 != 0
+    {
+        return Err(Error::Display("Unsupported NV12 display aperture".into()));
+    }
+    Ok(visible)
+}
+
+fn nv12_size(output: &IMFMediaType, coded: Extent) -> Result<Extent> {
+    // MF_MT_FRAME_SIZE can include padding to a coding-block boundary.
+    for key in [MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_GEOMETRIC_APERTURE] {
+        let mut bytes = [0; size_of::<MFVideoArea>()];
+        let mut length = 0;
+        match unsafe { output.GetBlob(&key, &mut bytes, Some(&mut length)) } {
+            Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => continue,
+            Err(error) => return Err(native(error)),
+            Ok(()) if length as usize != bytes.len() => {
+                return Err(Error::Display(
+                    "Invalid NV12 display aperture length".into(),
+                ));
+            }
+            Ok(()) => {
+                // SAFETY: MFVideoArea is a C structure of integers. The exact-size
+                // byte buffer may be unaligned, and every bit pattern is valid.
+                let area = unsafe { bytes.as_ptr().cast::<MFVideoArea>().read_unaligned() };
+                return visible_size(coded, area);
+            }
+        }
+    }
+    Ok(coded)
+}
+
 impl Drop for Converter {
     fn drop(&mut self) {
         unsafe { nhg_converter_free(self.0.as_ptr()) }
@@ -327,7 +365,12 @@ impl Decoder {
     fn verify_output(&mut self, output: &IMFMediaType) -> Result<()> {
         unsafe {
             let dimensions = output.GetUINT64(&MF_MT_FRAME_SIZE).map_err(native)?;
-            self.size = Extent::new((dimensions >> 32) as u32, dimensions as u32)?;
+            let coded = Extent::new((dimensions >> 32) as u32, dimensions as u32)?;
+            self.size = if self.main_420 {
+                nv12_size(output, coded)?
+            } else {
+                coded
+            };
             self.full_range = output
                 .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
                 .unwrap_or(MFNominalRange_0_255.0 as u32)
@@ -425,6 +468,25 @@ impl Drop for Decoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nv12_crops_padding_without_accepting_invalid_rectangles() {
+        let coded = super::Extent::new(4112, 2672).unwrap();
+        let mut area = super::MFVideoArea::default();
+        area.Area.cx = 4112;
+        area.Area.cy = 2658;
+        assert_eq!(
+            super::visible_size(coded, area).unwrap(),
+            super::Extent::new(4112, 2658).unwrap()
+        );
+        for height in [-2, 0, 2659, 2674] {
+            area.Area.cy = height;
+            assert!(super::visible_size(coded, area).is_err());
+        }
+        area.Area.cy = 2658;
+        area.OffsetY.value = 2;
+        assert!(super::visible_size(coded, area).is_err());
+    }
+
     #[test]
     #[ignore = "requires a Windows HEVC decoder and an NV12-capable GPU"]
     fn main_420_gpu_pixels_and_recovery() {
