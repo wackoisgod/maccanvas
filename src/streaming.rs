@@ -132,6 +132,8 @@ pub struct StreamSettings {
     pub max_fps: u16,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hevc_420: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_1440p: bool,
 }
 
 impl Default for StreamSettings {
@@ -144,6 +146,7 @@ impl Default for StreamSettings {
             hevc_bitrate_bps: 0,
             max_fps: 60,
             hevc_420: false,
+            virtual_1440p: false,
         }
     }
 }
@@ -153,7 +156,8 @@ impl StreamSettings {
         self.encoding.requires_reconnect(next.encoding)
             || (self.encoding.is_hevc()
                 && (self.hevc_bitrate_bps != next.hevc_bitrate_bps
-                    || self.hevc_420 != next.hevc_420))
+                    || self.hevc_420 != next.hevc_420
+                    || self.virtual_1440p != next.virtual_1440p))
     }
 
     pub fn validate_authentication(self, authentication: crate::profiles::AuthMode) -> Result<()> {
@@ -167,9 +171,9 @@ impl StreamSettings {
     }
 
     pub fn validate(self) -> Result<()> {
-        if self.hevc_420 && !self.encoding.is_hevc() {
+        if !self.encoding.is_hevc() && (self.virtual_1440p || self.hevc_420) {
             return Err(Error::Configuration(
-                "4:2:0 requires a High Performance session".into(),
+                "The selected video options require HEVC".into(),
             ));
         }
         if self.encoding.is_hevc() && self.target_kbps != 0 {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-slint::include_modules!();
+mod view;
+use view::{App, CodecGuide, FileRow, Machine, TrafficBar};
 mod app;
 
 fn start() -> Result<(), Box<dyn std::error::Error>> {

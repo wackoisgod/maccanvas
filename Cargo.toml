@@ -2,7 +2,7 @@
 name = "maccanvas"
 version = "0.5.9"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100"
 license = "AGPL-3.0-or-later"
 description = "A lightweight Windows VNC viewer built for macOS Screen Sharing"
 repository = "https://github.com/false00/maccanvas"
@@ -15,7 +15,6 @@ crypto-bigint = { version = "0.7", features = ["alloc", "zeroize"] }
 ctr = "0.9"
 des = { version = "0.8", features = ["zeroize"] }
 dirs = "6"
-fast_image_resize = "5"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.3"
 hmac = "0.12"
@@ -40,7 +39,11 @@ subtle = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync", "macros"] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
-slint = { version = "1.18", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "raw-window-handle-06", "accessibility", "compat-1-18", "unstable-winit-030"] }
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+gpui_renderer_d3d11 = "=0.3.0"
+async-channel = "2"
+futures = "0.3"
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 windows = { version = "0.62", features = ["Foundation", "Security_Credentials_UI", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Networking_WinHttp", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_WinRT", "Win32_System_Registry", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_IO", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_JobObjects"] }
@@ -55,7 +58,6 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "png
 [build-dependencies]
 cc = "1.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-slint-build = "1.18"
 winresource = "0.1"
 resvg = { version = "0.48", default-features = false }
 
@@ -65,6 +67,9 @@ windows = { version = "0.62", features = ["Win32_System_StationsAndDesktops", "W
 
 [profile.dev.package.native-hevc]
 opt-level = 3
+
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "crates/gpui_renderer_d3d11" }
 
 [profile.release]
 lto = "thin"

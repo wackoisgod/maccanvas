@@ -77,9 +77,11 @@ impl<'a> Table<'a> {
                 let value = self.range(start, size)?;
                 Ok(length == KEY.len()
                     && value
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .zip(KEY)
-                        .all(|(pair, expected)| pair == [0, *expected]))
+                        .all(|(&pair, expected)| pair == [0, *expected]))
             }
             _ => Err(failed("dictionary key is not a string")),
         }

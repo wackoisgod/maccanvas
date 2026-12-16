@@ -35,7 +35,7 @@ pub(crate) mod http;
 mod notes;
 mod shortcuts;
 
-pub use notes::{Note, NoteKind, markdown as notes_markdown, plain_text as notes_text};
+pub use notes::{Note, NoteKind, plain_text as notes_text};
 
 const REPOSITORY: &str = "false00/maccanvas";
 const ASSET: &str = "MacCanvas-windows-x64.exe";

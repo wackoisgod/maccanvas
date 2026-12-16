@@ -24,7 +24,13 @@ pub enum Update {
 }
 
 fn update(image: Arc<Image>) -> Update {
-    if image.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+    if image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] != 0)
+    {
         Update::Image(image)
     } else {
         Update::Hidden

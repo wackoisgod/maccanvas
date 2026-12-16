@@ -236,7 +236,12 @@ pub(super) fn png_to_dib(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         // BGRA, sRGB, image intent.
         dib[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
-    for (out, pixel) in dib[HEADER..].chunks_exact_mut(4).zip(image.chunks_exact(4)) {
+    for (out, pixel) in dib[HEADER..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(image.as_chunks::<4>().0)
+    {
         out.copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
     }
     Some(dib)

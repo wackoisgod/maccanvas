@@ -578,7 +578,9 @@ fn read_pcm(mut reader: impl Read, control: &DecoderControl) -> Result<()> {
         reader.read_exact(&mut bytes[1..])?;
         let samples = Zeroizing::new(
             bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
                 .collect::<Vec<_>>(),
         );
@@ -675,7 +677,9 @@ mod tests {
         assert_eq!(samples.len(), 100 * 480 * CHANNELS);
         let amplitude = |channel: usize, frequency: f64| {
             let signal: Vec<_> = samples
-                .chunks_exact(CHANNELS)
+                .as_chunks::<CHANNELS>()
+                .0
+                .iter()
                 .skip(1920)
                 .take(100 * 480 - 2880)
                 .map(|frame| f64::from(frame[channel]) / 32768.0)

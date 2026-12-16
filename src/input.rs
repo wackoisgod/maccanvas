@@ -412,7 +412,7 @@ mod tests {
         .write(&mut bytes)
         .unwrap();
         assert_eq!(bytes.len(), 5 * 12);
-        for (index, pair) in bytes.chunks_exact(12).enumerate() {
+        for (index, &pair) in bytes.as_chunks::<12>().0.iter().enumerate() {
             assert_eq!(
                 pair,
                 [

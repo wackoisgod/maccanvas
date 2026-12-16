@@ -83,32 +83,6 @@ pub fn parse(markdown: &str) -> Vec<Note> {
     notes
 }
 
-/// CommonMark for Slint's `StyledText`: bold headings, list items, and paragraphs.
-/// Every ASCII punctuation mark is escaped, so release text can't add links, HTML,
-/// or any other formatting.
-pub fn markdown(notes: &[Note]) -> String {
-    let mut output = String::new();
-    let mut previous = None;
-    for note in notes {
-        if let Some(previous) = previous {
-            // StyledText has no paragraph spacing, so a no-break space paragraph separates blocks.
-            output.push_str(match (previous, note.kind) {
-                (NoteKind::Bullet, NoteKind::Bullet) => "\n",
-                (NoteKind::Heading, _) => "\n\n",
-                _ => "\n\n\u{a0}\n\n",
-            });
-        }
-        let text = escape(&note.text);
-        match note.kind {
-            NoteKind::Heading => output.push_str(&format!("**{text}**")),
-            NoteKind::Bullet => output.push_str(&format!("- {text}")),
-            NoteKind::Paragraph => output.push_str(&text),
-        }
-        previous = Some(note.kind);
-    }
-    output
-}
-
 /// The notes as plain lines, for screen readers and as a formatting fallback.
 pub fn plain_text(notes: &[Note]) -> String {
     let lines: Vec<_> = notes
@@ -119,18 +93,6 @@ pub fn plain_text(notes: &[Note]) -> String {
         })
         .collect();
     lines.join("\n")
-}
-
-fn escape(text: &str) -> String {
-    let mut output = String::with_capacity(text.len() * 2);
-    // U+E541 marks interpolation slots in Slint's Markdown parser.
-    for ch in text.chars().filter(|&ch| ch != '\u{e541}') {
-        if ch.is_ascii_punctuation() {
-            output.push('\\');
-        }
-        output.push(ch);
-    }
-    output
 }
 
 fn heading(line: &str) -> Option<&str> {
@@ -290,18 +252,15 @@ mod tests {
     }
 
     #[test]
-    fn display_markdown_escapes_release_text_instead_of_formatting_it() {
+    fn release_text_is_plain_and_preserves_bullets() {
         let notes = [
-            note(NoteKind::Heading, "What changed"),
-            note(NoteKind::Bullet, "Faster *scroll*"),
-            note(NoteKind::Bullet, "See <u>x</u> [link](https://x.test) 1."),
-            note(NoteKind::Paragraph, "# not a heading \u{e541}"),
+            note(NoteKind::Heading, "Changes"),
+            note(NoteKind::Bullet, "A <b>literal</b> [link](https://x.test)"),
         ];
         assert_eq!(
-            markdown(&notes),
-            "**What changed**\n\n- Faster \\*scroll\\*\n- See \\<u\\>x\\<\\/u\\> \\[link\\]\\(https\\:\\/\\/x\\.test\\) 1\\.\n\n\u{a0}\n\n\\# not a heading "
+            plain_text(&notes),
+            "Changes\n\u{2022} A <b>literal</b> [link](https://x.test)"
         );
-        assert!(markdown(&[]).is_empty());
     }
 
     #[test]

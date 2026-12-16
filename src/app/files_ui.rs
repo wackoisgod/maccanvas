@@ -11,7 +11,6 @@ use maccanvas::{
     telemetry,
 };
 use serde_json::json;
-use slint::{ComponentHandle, ModelRc, VecModel};
 use tokio::sync::oneshot;
 
 use super::{State, window_handle};
@@ -123,7 +122,7 @@ fn fail(app: &App, error: impl std::fmt::Display) {
 }
 
 fn rows(app: &App, files: &Files) {
-    app.set_file_entries(ModelRc::from(Rc::new(VecModel::from(
+    app.set_file_entries(
         files
             .entries
             .iter()
@@ -143,7 +142,7 @@ fn rows(app: &App, files: &Files) {
                 .into(),
             })
             .collect::<Vec<_>>(),
-    ))));
+    );
 }
 
 fn size(bytes: u64) -> String {
@@ -211,7 +210,7 @@ fn request_clipboard(app: &App, state: &mut State, action: ClipboardAction) -> R
     if app.get_files_connected() {
         clipboard_command(app, state, action)?;
         if !app.get_modal_open() {
-            app.invoke_focus_canvas();
+            app.set_canvas_focused(true);
         }
     } else {
         prepare_ssh(app, state)?;
@@ -261,7 +260,7 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
             {
                 let mut state = clipboard_closing.borrow_mut();
                 state.files.pending_clipboard = None;
-                if app.get_clipboard_over_ssh()
+                if !app.get_hevc_active()
                     && (app.get_files_connecting() || app.get_files_key_pending())
                 {
                     state.files.stop(&app);
@@ -269,7 +268,7 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
             }
             app.set_clipboard_open(false);
             if app.get_connected() {
-                app.invoke_focus_canvas();
+                app.set_canvas_focused(true);
             }
         }
     });
@@ -346,7 +345,7 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
             }
             app.set_files_open(false);
             if app.get_connected() {
-                app.invoke_focus_canvas();
+                app.set_canvas_focused(true);
             }
         }
     });
@@ -559,7 +558,7 @@ pub(super) fn tick(app: &App, state: &mut State) -> Result<()> {
                 app.set_files_status("SSH host verified. Reading your Mac folder...".into());
                 if app.get_clipboard_open() && state.files.pending_clipboard.is_some() {
                     app.set_clipboard_open(false);
-                    app.invoke_focus_canvas();
+                    app.set_canvas_focused(true);
                 }
             }
             Event::Directory { path, entries } => {

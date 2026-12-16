@@ -250,7 +250,7 @@ For a portable copy, delete the executable.
 
 ## Build and credits
 
-Install rustup, Visual Studio C++ Build Tools, and CMake 3.15+, then:
+Install rustup, Visual Studio C++ Build Tools with the Windows SDK, and CMake 3.15+, then:
 
 ```powershell
 cargo test --locked
@@ -259,18 +259,19 @@ cargo build --release --locked
 ```
 
 The pinned toolchain builds `target\x86_64-pc-windows-msvc\release\maccanvas.exe`.
-Rust + Slint with GPU rendering, Windows-selected NVIDIA NVDEC or cross-vendor D3D11
-decoding for supported 8-bit HEVC 4:4:4 streams, a bundled libde265 software
-fallback, and static Microsoft C runtime. D3D11 decoding uses the installed
-Windows HEVC decoder component; NVIDIA NVDEC does not need it or a CUDA toolkit.
-Windows releases are built and tested in GitHub Actions.
+This branch uses GPUI with its Windows Direct3D 11 backend. It retains
+Windows-selected NVDEC and Media Foundation decode, bundled libde265 software
+decode, and the static Microsoft C runtime. Quality includes separate controls
+for HEVC 4:2:0 and a 2560 × 1440 virtual display. Changing either reconnects the
+session. Leave both off for a standard 4:4:4 physical display session.
 
-Check clipboard-button focus, pressed appearance, and separate action counts
-without touching either clipboard or connecting to a Mac:
+Run the clipboard action tests without connecting to a Mac. The second test
+opens a temporary GPUI window with a 1440p four-color HEVC fixture. It requires
+an NV12-capable GPU and a Windows HEVC decoder and fails on CPU transfer.
 
 ```powershell
-cargo test --example clipboard_buttons --locked
-cargo run --example clipboard_buttons --locked
+cargo test --locked --bin maccanvas clipboard_actions
+cargo test --locked --bin maccanvas direct3d_window_displays_hardware_frames -- --ignored --nocapture
 ```
 
 To reuse the official audio converter in a source build, run this before the
@@ -291,15 +292,17 @@ cargo run --release -- --video-info
 
 For fallback testing, set `$env:MACCANVAS_VIDEO_DECODER = 'software'` before
 launching; remove it with `Remove-Item Env:MACCANVAS_VIDEO_DECODER` to return to
-automatic selection. `SLINT_BACKEND=winit-software` selects software UI rendering.
+automatic selection.
 Use `MACCANVAS_VIDEO_DECODER=d3d11` to test the Intel/AMD-first D3D11 path on a
 hybrid system, or `MACCANVAS_VIDEO_DECODER=nvdec` to test NVIDIA NVDEC only.
 These are explicit diagnostic overrides; unset the variable or use `auto` to
 follow Windows' GPU selection.
-GPU decoding and color conversion use NVDEC or D3D11, followed by a readback for
-the Slint GPU renderer. Direct D3D11/OpenGL texture sharing is experimental and
-disabled by default after failing live presentation testing; it can be requested
-with `MACCANVAS_GPU_PRESENTATION=shared` for diagnostics only. Unsupported streams
+
+The viewer imports shared D3D11 textures on GPUI's device. Each new converted
+frame is copied once on the GPU into a shader resource. Repainting the cursor or
+the UI reuses this resource. A failed import displays a warning and falls back
+to a CPU transfer. The [local renderer extension](crates/gpui_renderer_d3d11/README.md)
+keeps the desktop in the same scene as the controls. Unsupported streams
 or hardware decode errors fall back to libde265. HEVC frames use a bounded
 latest-frame pacer, and cached Mac cursor shapes are drawn locally.
 

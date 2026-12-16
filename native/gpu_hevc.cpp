@@ -136,6 +136,22 @@ struct Output {
   ComPtr<ID3D11Texture2D> texture;
 };
 
+// The decoder and GPUI use different D3D11 devices on the same adapter.
+// Each side acquires key 0 while it owns a frame. The frame pool prevents
+// the producer from recycling a surface while it is queued for display.
+struct SurfaceLock {
+  ComPtr<IDXGIKeyedMutex> mutex;
+  explicit SurfaceLock(ID3D11Texture2D* texture) {
+    checked(texture->QueryInterface(IID_PPV_ARGS(&mutex)), "Query video mutex");
+    if (mutex->AcquireSync(0, 100) != S_OK) {
+      throw std::runtime_error("Cannot synchronize the video texture");
+    }
+  }
+  ~SurfaceLock() { mutex->ReleaseSync(0); }
+  SurfaceLock(const SurfaceLock&) = delete;
+  SurfaceLock& operator=(const SurfaceLock&) = delete;
+};
+
 struct Frame {
   std::shared_ptr<Output> output;
   ComPtr<ID3D11Device> device;
@@ -276,10 +292,11 @@ struct Converter {
       description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
       description.Usage = D3D11_USAGE_DEFAULT;
       description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-      description.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+      description.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
       checked(device->CreateTexture2D(&description, nullptr, &output->texture), "CreateTexture2D(D3D11 RGBA)");
       pool.push_back(output);
     }
+    SurfaceLock lock(output->texture.Get());
     D3D11_BOX region{0, 0, 0, width, height, 1};
     context->CopySubresourceRegion(input.Get(), 0, 0, 0, 0, source, subresource, &region);
     ComPtr<ID3D11RenderTargetView> target;
@@ -544,7 +561,7 @@ struct Decoder {
       texture.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
       texture.Usage = D3D11_USAGE_DEFAULT;
       texture.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-      texture.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+      texture.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
       checked(device->CreateTexture2D(&texture, nullptr, &output->texture), "CreateTexture2D(RGBA)");
       pool.push_back(output);
     }
@@ -582,6 +599,7 @@ struct Decoder {
       throw;
     }
     ComPtr<ID3D11RenderTargetView> target;
+    SurfaceLock lock(output->texture.Get());
     checked(device->CreateRenderTargetView(output->texture.Get(), nullptr, &target), "CreateRenderTargetView");
     float factors[] = {full_range ? 0.0f : 16.0f, full_range ? 1.0f : 255.0f / 219.0f,
                        full_range ? 1.0f : 255.0f / 224.0f, 0.0f};
@@ -713,6 +731,7 @@ int nhg_frame_read(void* opaque, uint8_t* bytes, size_t length,
     description.MiscFlags = 0;
     ComPtr<ID3D11Texture2D> staging;
     checked(frame.device->CreateTexture2D(&description, nullptr, &staging), "CreateTexture2D(readback)");
+    SurfaceLock lock(frame.output->texture.Get());
     frame.context->CopyResource(staging.Get(), frame.output->texture.Get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
     checked(frame.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped), "Map GPU readback");

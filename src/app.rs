@@ -5,18 +5,13 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     rc::Rc,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::Ordering,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use crate::view::{PointerEventButton, PointerEventKind, Video};
 use serde_json::json;
-use slint::{
-    ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
-    language::{PointerEventButton, PointerEventKind},
-    winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent},
-};
 use uuid::Uuid;
 
 use maccanvas::{
@@ -26,11 +21,9 @@ use maccanvas::{
     credentials::{AuditedVault, CredentialSource, CredentialStore},
     drag_out::{self, NativeDrag},
     error::{Error, Result},
-    framebuffer::Framebuffer,
     geometry::{Extent, Viewport},
     input::{self, Command},
     profiles::{self, AuthMode, Profile, Settings},
-    render::{Job, Renderer},
     session::{Event, Frames, Request, Session},
     streaming::{Encoding, StreamSettings, encoding_name, parse_hevc_bitrate_mbps, raw_estimate},
     telemetry::{self, Monitor},
@@ -73,14 +66,8 @@ struct State {
     clipboard_copy_until: Option<(Instant, u32)>,
     generation: u64,
     frames: Frames,
-    frame: Option<Arc<Framebuffer>>,
-    gpu_frame: Option<Arc<maccanvas::render::gpu::nvdec::Frame>>,
-    gpu_renderer: bool,
     source_size: Option<Extent>,
     viewport: Option<Viewport>,
-    renderer: Renderer,
-    ticket: u64,
-    layout: (f32, f32, f32),
     buttons: u8,
     remote_drag_name: Option<String>,
     pointer: (u16, u16),
@@ -91,7 +78,6 @@ struct State {
     modifiers: [bool; 4],
     monitor: Monitor,
     frame_number: u64,
-    last_displayed_frame: u64,
     theme_checked: Instant,
     updater: Updater,
 }
@@ -208,7 +194,7 @@ fn model(app: &App, state: &State) {
             saved: profile.has_saved_credentials,
         })
         .collect();
-    app.set_machines(ModelRc::from(Rc::new(VecModel::from(rows))));
+    app.set_machines(rows);
     app.set_selected(
         state
             .selected
@@ -333,7 +319,7 @@ fn preferences(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
 fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     let width = app.get_canvas_width();
     let height = app.get_canvas_height();
-    let dpi = app.window().scale_factor();
+    let dpi = app.scale.get();
     if width <= 0.0 || height <= 0.0 {
         return Ok(());
     }
@@ -343,36 +329,14 @@ fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
             return Ok(());
         };
         let viewport = Viewport::fit(size, width, height, dpi)?;
-        state.layout = (width, height, dpi);
         state.viewport = Some(viewport);
-        state.ticket += 1;
-        if let Some(frame) = state.frame.clone() {
-            if state.gpu_renderer {
-                let mut pixels =
-                    SharedPixelBuffer::<Rgba8Pixel>::new(frame.size.width, frame.size.height);
-                pixels.make_mut_bytes().copy_from_slice(&frame.rgba);
-                app.set_frame_image(slint::Image::from_rgba8(pixels));
-            } else {
-                state.renderer.request(Job {
-                    frame,
-                    viewport,
-                    generation: state.generation,
-                    ticket: state.ticket,
-                    frame_number: state.frame_number,
-                })?;
-            }
-        }
         viewport
     };
     app.set_draw_left(viewport.left);
     app.set_draw_top(viewport.top);
     app.set_draw_width(viewport.width);
     app.set_draw_height(viewport.height);
-    let scaling = if state.borrow().gpu_renderer {
-        "GPU fit"
-    } else {
-        "Lanczos fit"
-    };
+    let scaling = "GPU fit";
     app.set_desktop_description(
         format!(
             "{} x {}  |  {scaling}",
@@ -394,101 +358,54 @@ fn disconnect(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     result
 }
 
-fn tick_video(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
-    let gpu = state
+fn tick_video(app: &App, state_ref: &Rc<RefCell<State>>) -> Result<()> {
+    let gpu = state_ref
         .borrow()
         .session
         .as_ref()
         .map(Session::take_gpu_frame)
         .transpose()?
         .flatten();
-    let gpu_changed = gpu.is_some();
-    if let Some(frame) = gpu {
-        let mut state = state.borrow_mut();
-        let size_changed = state.source_size != Some(frame.size);
-        app.set_remote_cursor_frame_width(frame.size.width as f32);
-        state.source_size = Some(frame.size);
-        state.frame = None;
+    let next = if let Some(frame) = gpu {
+        Some((frame.size, Video::Gpu(frame)))
+    } else {
+        let next = state_ref
+            .borrow()
+            .frames
+            .lock()
+            .map_err(|_| Error::Display("Frame queue is unavailable".into()))?
+            .take();
+        next.map(|frame| {
+            let frame = Arc::unwrap_or_clone(frame);
+            (
+                frame.size,
+                Video::Software(crate::view::rgba_image(
+                    frame.size.width,
+                    frame.size.height,
+                    frame.rgba,
+                )),
+            )
+        })
+    };
+    if let Some((size, frame)) = next {
+        if state_ref.borrow().source_size != Some(size) {
+            let mut state = state_ref.borrow_mut();
+            state.source_size = Some(size);
+            app.set_remote_cursor_frame_width(size.width as f32);
+            guide(app, Some(size));
+            drop(state);
+            refresh_layout(app, state_ref)?;
+        }
+        let mut state = state_ref.borrow_mut();
+        if state.frame_number == 0 {
+            state.audit.event("media.hevc.presentation.selected", Level::Info, json!({
+                "media.presentation": if matches!(frame, Video::Gpu(_)) { "d3d11_shared" } else { "d3d11_upload" },
+            }))?;
+        }
         state.frame_number += 1;
-        if state.gpu_renderer {
-            state.gpu_frame = Some(frame);
-        } else {
-            let rgba = frame.read_rgba()?;
-            state.frame = Some(Arc::new(Framebuffer {
-                size: frame.size,
-                rgba,
-            }));
-            state.gpu_frame = None;
-        }
-        if size_changed {
-            guide(app, state.source_size);
-        }
-        app.window().request_redraw();
-    }
-    let frame = state
-        .borrow()
-        .frames
-        .lock()
-        .map_err(|_| Error::Display("Frame queue is unavailable".into()))?
-        .take();
-    let changed = frame.is_some() || gpu_changed;
-    if let Some(frame) = frame {
-        let mut state = state.borrow_mut();
-        let size_changed = state.source_size != Some(frame.size);
-        app.set_remote_cursor_frame_width(frame.size.width as f32);
-        state.source_size = Some(frame.size);
-        state.gpu_frame = None;
-        state.frame = Some(frame);
-        state.frame_number += 1;
-        if size_changed {
-            guide(app, state.source_size);
-        }
-    }
-    let layout = (
-        app.get_canvas_width(),
-        app.get_canvas_height(),
-        app.window().scale_factor(),
-    );
-    if changed || layout != state.borrow().layout {
-        refresh_layout(app, state)?;
-    }
-    if changed && state.borrow().frame_number == 1 {
-        let state = state.borrow();
-        state.audit.event(
-            "media.hevc.presentation.frame_ready",
-            Level::Info,
-            json!({
-                "media.frame.width":state.source_size.map(|size| size.width),
-                "media.frame.height":state.source_size.map(|size| size.height),
-                "media.renderer.gpu":state.gpu_renderer,
-                "media.frame.gpu":state.gpu_frame.is_some(),
-                "media.draw.width":app.get_draw_width(),
-                "media.draw.height":app.get_draw_height(),
-            }),
-        )?;
-    }
-    let rendered = state.borrow().renderer.take()?;
-    if let Some(rendered) = rendered {
-        let valid = {
-            let state = state.borrow();
-            rendered.generation == state.generation
-                && !state.gpu_renderer
-                && rendered.ticket <= state.ticket
-                && state.viewport == Some(rendered.viewport)
-        };
-        if valid {
-            let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(
-                rendered.viewport.pixels.width,
-                rendered.viewport.pixels.height,
-            );
-            pixels.make_mut_bytes().copy_from_slice(&rendered.rgba);
-            app.set_frame_image(slint::Image::from_rgba8(pixels));
-            let mut state = state.borrow_mut();
-            if rendered.frame_number != state.last_displayed_frame {
-                state.last_displayed_frame = rendered.frame_number;
-                state.monitor.displayed();
-            }
-        }
+        app.video.replace(Some(frame));
+        app.fresh_video.set(true);
+        app.dirty.set(true);
     }
     Ok(())
 }
@@ -499,13 +416,10 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
         let release = state.release();
         let session = state.session.take();
         state.generation += 1;
-        state.frame = None;
-        state.gpu_frame = None;
         state.source_size = None;
         state.viewport = None;
         state.monitor = Monitor::new(Instant::now());
         state.frame_number = 0;
-        state.last_displayed_frame = 0;
         state.connection_credentials = None;
         state.reconnect = None;
         state.reconnect_attempt = 0;
@@ -538,16 +452,16 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     app.set_clipboard_open(false);
     app.set_audio_open(false);
     app.set_audio_status("Audio is available with HEVC.".into());
-    app.set_frame_image(slint::Image::default());
+    app.video.take();
+    app.cursor.take();
+    app.fresh_video.set(false);
     app.set_active_encoding("Waiting for pixels".into());
     app.set_status("Disconnected".into());
     app.set_desktop_description("".into());
     app.set_download_rate("0.0 kbps".into());
     app.set_upload_rate("0.0 kbps".into());
     app.set_fps_text("0 FPS".into());
-    app.set_traffic(ModelRc::from(Rc::new(VecModel::from(
-        vec![TrafficBar::default(); telemetry::HISTORY],
-    ))));
+    app.set_traffic(vec![TrafficBar::default(); telemetry::HISTORY]);
     result
 }
 
@@ -581,12 +495,10 @@ fn start_connection(
     let reconnect_credentials = credentials.clone();
     state.generation += 1;
     state.frames = Arc::new(Mutex::new(None));
-    state.gpu_frame = None;
     app.set_remote_cursor_ready(false);
     app.set_remote_cursor_hidden(false);
     state.monitor = Monitor::new(Instant::now());
     state.frame_number = 0;
-    state.last_displayed_frame = 0;
     state.clipboard = native::Watcher::default();
     state.pending_clipboard = None;
     state.clipboard_copy_until = None;
@@ -609,27 +521,9 @@ fn start_connection(
         generation: state.generation,
     };
     let session = Session::start(request, events.clone(), state.frames.clone())?;
-    let weak = Arc::new(Mutex::new(app.as_weak()));
-    let queued = Arc::new(AtomicBool::new(false));
+    let wake = app.wake.clone();
     session.set_frame_notifier(Arc::new(move || {
-        if queued.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let Ok(weak) = weak.lock() else {
-            queued.store(false, Ordering::Release);
-            return;
-        };
-        let pending = queued.clone();
-        if weak
-            .clone()
-            .upgrade_in_event_loop(move |app| {
-                pending.store(false, Ordering::Release);
-                app.invoke_video_frame_ready();
-            })
-            .is_err()
-        {
-            queued.store(false, Ordering::Release);
-        }
+        let _ = wake.try_send(());
     }))?;
     state.connection_profile = Some(profile);
     state.connection_credentials = Some(reconnect_credentials);
@@ -880,6 +774,7 @@ fn stream_form(app: &App, settings: StreamSettings) {
     app.set_manual_bandwidth(settings.target_kbps != 0);
     app.set_manual_hevc_bitrate(settings.hevc_bitrate_bps != 0);
     app.set_hevc_420(settings.hevc_420);
+    app.set_virtual_1440p(settings.virtual_1440p);
     app.set_hevc_mbps(
         if settings.hevc_bitrate_bps == 0 {
             "60".to_owned()
@@ -935,6 +830,7 @@ fn read_stream_form(app: &App) -> Result<StreamSettings> {
         } else {
             0
         },
+        virtual_1440p: encoding.is_hevc() && app.get_virtual_1440p(),
         max_fps: app
             .get_max_fps()
             .parse::<u16>()
@@ -1010,18 +906,15 @@ fn guide(app: &App, size: Option<Extent>) {
             }
         })
         .collect::<Vec<_>>();
-    app.set_codec_guide(ModelRc::from(Rc::new(VecModel::from(rows))));
+    app.set_codec_guide(rows);
 }
 
 fn window_handle(app: &App) -> Result<isize> {
-    let provider = app.window().window_handle();
-    let handle = provider
-        .window_handle()
-        .map_err(|error| Error::Consent(error.to_string()))?;
-    match handle.as_raw() {
-        RawWindowHandle::Win32(handle) => Ok(handle.hwnd.get()),
-        _ => Err(Error::Consent("A native Windows window is required".into())),
+    let hwnd = app.hwnd.get();
+    if hwnd == 0 {
+        return Err(Error::Consent("A native Windows window is required".into()));
     }
+    Ok(hwnd)
 }
 
 fn begin_explorer_drag(app: &App, state: &mut State) -> Result<Option<NativeDrag>> {
@@ -1053,27 +946,19 @@ fn begin_explorer_drag(app: &App, state: &mut State) -> Result<Option<NativeDrag
     Ok(Some(drag))
 }
 
-fn drop_windows_file(app: &App, state: &State, path: &std::path::Path) -> Result<()> {
-    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
-
+fn drop_windows_file(
+    app: &App,
+    state: &State,
+    path: &std::path::Path,
+    x: f32,
+    y: f32,
+) -> Result<()> {
     if !app.get_connected() || app.get_modal_open() || !app.get_hevc_active() {
         return Ok(());
     }
-    let (Some(viewport), Some(session)) = (state.viewport, state.session.as_ref()) else {
-        return Ok(());
-    };
-    let origin = app
-        .window()
-        .with_winit_window(|window| window.inner_position())
-        .ok_or_else(|| Error::Display("The native window is unavailable.".into()))?
-        .map_err(|error| Error::Display(error.to_string()))?;
-    let mut cursor = POINT::default();
-    // SAFETY: Windows writes the screen position to a valid POINT.
-    unsafe { GetCursorPos(&mut cursor) }.map_err(|error| Error::Display(error.to_string()))?;
-    let scale = app.window().scale_factor();
-    let x = (cursor.x - origin.x) as f32 / scale - app.get_canvas_origin_x();
-    let y = (cursor.y - origin.y) as f32 / scale - app.get_canvas_origin_y();
-    if let Some((x, y)) = viewport.to_remote(x, y, false) {
+    if let (Some(viewport), Some(session)) = (state.viewport, state.session.as_ref())
+        && let Some((x, y)) = viewport.to_remote(x, y, false)
+    {
         session.drop_file(path.to_owned(), x, y)?;
     }
     Ok(())
@@ -1132,12 +1017,6 @@ fn tick_audio(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     Ok(())
 }
 
-fn release_notes(release: &updates::Release) -> slint::StyledText {
-    slint::StyledText::from_markdown(&updates::notes_markdown(&release.notes)).unwrap_or_else(
-        |_| slint::StyledText::from_plain_text(&updates::notes_text(&release.notes)),
-    )
-}
-
 fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     loop {
         let event = state.borrow().updater.event()?;
@@ -1151,7 +1030,6 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
                     Ok(Some(release)) => {
                         app.set_update_available(true);
                         app.set_update_version(release.version.to_string().into());
-                        app.set_update_notes(release_notes(&release));
                         app.set_update_notes_text(updates::notes_text(&release.notes).into());
                         app.set_update_status("A new version is available. The download will be verified before installation. Saved Macs and logins stay.".into());
                         app.set_update_banner(true);
@@ -1160,7 +1038,6 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
                     Ok(None) => {
                         state.updater.release = None;
                         app.set_update_available(false);
-                        app.set_update_notes(slint::StyledText::default());
                         app.set_update_notes_text("".into());
                         app.set_update_notes_open(false);
                         app.set_update_banner(false);
@@ -1186,8 +1063,7 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
                             command.arg("--data-dir").arg(directory);
                         }
                         match command.spawn() {
-                            Ok(_) => slint::quit_event_loop()
-                                .map_err(|error| Error::Update(error.to_string()))?,
+                            Ok(_) => app.quit.set(true),
                             Err(error) => {
                                 app.set_update_available(false);
                                 state.updater.restart_required = true;
@@ -1234,40 +1110,31 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
 }
 
 fn keysym(text: &str) -> Option<u32> {
-    use slint::platform::Key;
-    let special = [
-        (Key::Backspace, 0xff08),
-        (Key::Tab, 0xff09),
-        (Key::Return, 0xff0d),
-        (Key::Escape, 0xff1b),
-        (Key::Delete, 0xffff),
-        (Key::Home, 0xff50),
-        (Key::End, 0xff57),
-        (Key::LeftArrow, 0xff51),
-        (Key::UpArrow, 0xff52),
-        (Key::RightArrow, 0xff53),
-        (Key::DownArrow, 0xff54),
-        (Key::PageUp, 0xff55),
-        (Key::PageDown, 0xff56),
-        (Key::Insert, 0xff63),
-        (Key::F1, 0xffbe),
-        (Key::F2, 0xffbf),
-        (Key::F3, 0xffc0),
-        (Key::F4, 0xffc1),
-        (Key::F5, 0xffc2),
-        (Key::F6, 0xffc3),
-        (Key::F7, 0xffc4),
-        (Key::F8, 0xffc5),
-        (Key::F9, 0xffc6),
-        (Key::F10, 0xffc7),
-        (Key::F11, 0xffc8),
-        (Key::F12, 0xffc9),
-    ];
-    for (key, symbol) in special {
-        let character: char = key.into();
-        if text == character.to_string() {
-            return Some(symbol);
-        }
+    let special = match text {
+        "backspace" => 0xff08,
+        "tab" => 0xff09,
+        "enter" | "return" => 0xff0d,
+        "escape" => 0xff1b,
+        "delete" => 0xffff,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "left" => 0xff51,
+        "up" => 0xff52,
+        "right" => 0xff53,
+        "down" => 0xff54,
+        "pageup" => 0xff55,
+        "pagedown" => 0xff56,
+        "insert" => 0xff63,
+        "space" => 0x20,
+        _ => 0,
+    };
+    if special != 0 {
+        return Some(special);
+    }
+    if let Some(number) = text.strip_prefix('f').and_then(|n| n.parse::<u32>().ok())
+        && (1..=12).contains(&number)
+    {
+        return Some(0xffbd + number);
     }
     let mut characters = text.chars();
     let character = characters.next()?;
@@ -1275,7 +1142,6 @@ fn keysym(text: &str) -> Option<u32> {
         return None;
     }
     let code = character as u32;
-    // Slint uses control characters for named keys, including Control itself.
     if character.is_control() || (0xe000..=0xf8ff).contains(&code) {
         return None;
     }
@@ -1295,7 +1161,7 @@ pub fn run(
     };
     let path = directory.join("settings.json");
     let settings = Settings::load(&path)?;
-    let app = App::new().map_err(|error| Error::Display(error.to_string()))?;
+    let app = App::new();
     app.set_dark_theme(match preview_theme {
         Some(dark) => dark,
         None => theme::system_dark()?,
@@ -1341,9 +1207,7 @@ pub fn run(
         app.set_update_status("Checks for updates on every launch.".into());
     }
     app.set_update_checking(updater.checking);
-    app.set_traffic(ModelRc::from(Rc::new(VecModel::from(
-        vec![TrafficBar::default(); telemetry::HISTORY],
-    ))));
+    app.set_traffic(vec![TrafficBar::default(); telemetry::HISTORY]);
     stream_form(&app, settings.streaming);
     stream_summary(&app, settings.streaming);
     guide(&app, None);
@@ -1371,14 +1235,8 @@ pub fn run(
         clipboard_copy_until: None,
         generation: 0,
         frames: Arc::new(Mutex::new(None)),
-        frame: None,
-        gpu_frame: None,
-        gpu_renderer: false,
         source_size: None,
         viewport: None,
-        renderer: Renderer::new(),
-        ticket: 0,
-        layout: (0.0, 0.0, 0.0),
         buttons: 0,
         remote_drag_name: None,
         pointer: (0, 0),
@@ -1389,119 +1247,16 @@ pub fn run(
         modifiers: [false; 4],
         monitor: Monitor::new(Instant::now()),
         frame_number: 0,
-        last_displayed_frame: 0,
         theme_checked: Instant::now(),
         updater,
     }));
-    let render_state = state.clone();
-    let render_app = app.as_weak();
-    let mut shared_gpu: Option<maccanvas::render::gpu::interop::Interop> = None;
-    let readback_requested = !maccanvas::render::gpu::direct_sharing_enabled();
-    let mut sharing_failed = readback_requested;
-    let mut sharing_reported = false;
-    let mut fallback_image: Option<(Arc<maccanvas::render::gpu::nvdec::Frame>, slint::Image)> =
-        None;
-    let mut presented = None;
-    let mut render_generation = 0;
-    let _ = app.window().set_rendering_notifier(move |phase, api| {
-        let Some(app) = render_app.upgrade() else { return };
-        match phase {
-            slint::RenderingState::RenderingSetup => {
-                render_state.borrow_mut().gpu_renderer = matches!(api, slint::GraphicsAPI::NativeOpenGL { .. });
-                let _ = render_state.borrow().audit.event("application.renderer.selected", Level::Info,
-                    json!({"media.renderer":if matches!(api, slint::GraphicsAPI::NativeOpenGL { .. }) { "opengl" } else { "software" }}));
-            }
-            slint::RenderingState::BeforeRendering => {
-                let (frame, generation, number, has_frame) = {
-                    let state = render_state.borrow();
-                    (state.gpu_frame.clone(), state.generation, state.frame_number, state.source_size.is_some())
-                };
-                if generation != render_generation {
-                    shared_gpu = None;
-                    fallback_image = None;
-                    sharing_failed = readback_requested;
-                    sharing_reported = false;
-                    render_generation = generation;
-                }
-                if let Some(frame) = frame {
-                    if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api
-                        && shared_gpu.is_none() && !sharing_failed
-                    {
-                        match unsafe { maccanvas::render::gpu::interop::Interop::new(get_proc_address) } {
-                            Ok(interop) => shared_gpu = Some(interop),
-                            Err(error) => {
-                                sharing_failed = true;
-                                let _ = render_state.borrow().audit.event("media.hevc.presentation.fallback", Level::Info,
-                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()}));
-                            }
-                        }
-                    }
-                    let direct = if let Some(interop) = shared_gpu.as_mut() {
-                        match interop.image(&frame) {
-                            Ok(image) => Some(image),
-                            Err(error) => {
-                                interop.finish();
-                                sharing_failed = true;
-                                let _ = render_state.borrow().audit.event("media.hevc.presentation.fallback", Level::Info,
-                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()}));
-                                None
-                            }
-                        }
-                    } else { None };
-                    if let Some(image) = direct {
-                        if !sharing_reported {
-                            let _ = render_state.borrow().audit.event("media.hevc.presentation.selected", Level::Info,
-                                json!({"media.presentation":"d3d11_opengl_shared","media.cpu.readback":false}));
-                            sharing_reported = true;
-                        }
-                        fallback_image = None;
-                        app.set_frame_image(image);
-                    } else {
-                        if sharing_failed { shared_gpu = None; }
-                        let unchanged = fallback_image.as_ref().is_some_and(|(previous, _)| Arc::ptr_eq(previous, &frame));
-                        if !unchanged {
-                            match frame.read_rgba() {
-                                Ok(rgba) => {
-                                    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(frame.size.width, frame.size.height);
-                                    pixels.make_mut_bytes().copy_from_slice(&rgba);
-                                    fallback_image = Some((frame, slint::Image::from_rgba8(pixels)));
-                                }
-                                Err(error) => notify(&app, error),
-                            }
-                        }
-                        if let Some((_, image)) = &fallback_image {
-                            if !sharing_reported {
-                                let _ = render_state.borrow().audit.event("media.hevc.presentation.selected", Level::Info,
-                                    json!({"media.presentation":"gpu_readback","media.cpu.readback":true}));
-                                sharing_reported = true;
-                            }
-                            app.set_frame_image(image.clone());
-                        }
-                    }
-                }
-                presented = has_frame.then_some((generation, number));
-            }
-            slint::RenderingState::AfterRendering => {
-                if let Some(interop) = shared_gpu.as_mut() { interop.finish(); }
-                if let Some((generation, number)) = presented.take() {
-                    let mut state = render_state.borrow_mut();
-                    if state.generation == generation && state.last_displayed_frame != number {
-                        state.last_displayed_frame = number;
-                        state.monitor.displayed();
-                    }
-                }
-            }
-            slint::RenderingState::RenderingTeardown => {
-                let _ = app.as_weak().upgrade_in_event_loop(|app| {
-                    app.set_frame_image(slint::Image::default());
-                });
-                shared_gpu = None;
-                fallback_image = None;
-                render_state.borrow_mut().gpu_renderer = false;
-            }
-            _ => (),
-        }
-    });
+    state.borrow().audit.event(
+        "application.renderer.selected",
+        Level::Info,
+        json!({"media.renderer":"gpui_d3d11"}),
+    )?;
+    let presented = state.clone();
+    app.on_presented(move || presented.borrow_mut().monitor.displayed());
     model(&app, &state.borrow());
     let frame_state = state.clone();
     let frame_app = app.as_weak();
@@ -1693,7 +1448,7 @@ pub fn run(
                     state.send(command)?;
                 }
                 app.set_clipboard_open(false);
-                app.invoke_focus_canvas();
+                app.set_canvas_focused(true);
                 Ok(())
             })();
             if let Err(error) = result {
@@ -1702,12 +1457,9 @@ pub fn run(
         }
     });
     let close_state = state.clone();
-    app.window().on_close_requested(move || {
-        if close_state.borrow().updater.installing || close_state.borrow().audio_install.is_some() {
-            slint::CloseRequestResponse::KeepWindowShown
-        } else {
-            slint::CloseRequestResponse::HideWindow
-        }
+    app.on_can_close(move || {
+        let state = close_state.borrow();
+        !state.updater.installing && state.audio_install.is_none()
     });
     let weak = app.as_weak();
     let disconnect_state = state.clone();
@@ -1748,7 +1500,7 @@ pub fn run(
         let Some(app) = weak.upgrade() else { return };
         let index = row_index(&app, &quick_state.borrow(), index);
         match index.and_then(|index| select(&app, &quick_state, Some(index))) {
-            Ok(()) if app.get_has_saved() => app.invoke_connect_requested(),
+            Ok(()) if app.get_has_saved() => app.connect_requested(),
             Ok(()) => (),
             Err(error) => notify(&app, error),
         }
@@ -1880,14 +1632,6 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
-    app.on_fullscreen_requested(move || {
-        if let Some(app) = weak.upgrade() {
-            let fullscreen = !app.window().is_fullscreen();
-            app.set_immersive(fullscreen);
-            app.window().set_fullscreen(fullscreen);
-        }
-    });
-    let weak = app.as_weak();
     let release_state = state.clone();
     app.on_release_input(move || {
         if let Some(app) = weak.upgrade()
@@ -1898,14 +1642,12 @@ pub fn run(
     });
     let weak = app.as_weak();
     let drop_state = state.clone();
-    app.window().on_winit_window_event(move |_, event| {
-        if let WindowEvent::DroppedFile(path) = event
-            && let Some(app) = weak.upgrade()
-            && let Err(error) = drop_windows_file(&app, &drop_state.borrow(), path)
+    app.on_file_drop(move |path, x, y| {
+        if let Some(app) = weak.upgrade()
+            && let Err(error) = drop_windows_file(&app, &drop_state.borrow(), &path, x, y)
         {
             notify(&app, error);
         }
-        EventResult::Propagate
     });
     let weak = app.as_weak();
     let pointer_state = state.clone();
@@ -1993,10 +1735,11 @@ pub fn run(
             state.flush_pointer()?;
             if down
                 && app.get_clipboard_shared()
-                && (event.modifiers.meta || (event.modifiers.control && app.get_ctrl_as_command()))
+                && (event.modifiers.platform
+                    || (event.modifiers.control && app.get_ctrl_as_command()))
                 && !event.modifiers.alt
             {
-                match event.text.as_str() {
+                match event.key.as_str() {
                     "v" | "V" => paste_windows(&app, &mut state, false)?,
                     "c" | "C" | "x" | "X"
                         if state.session.as_ref().is_some_and(Session::uses_hevc) =>
@@ -2011,7 +1754,7 @@ pub fn run(
                 event.modifiers.shift,
                 event.modifiers.control && !app.get_ctrl_as_command(),
                 event.modifiers.alt,
-                event.modifiers.meta || (event.modifiers.control && app.get_ctrl_as_command()),
+                event.modifiers.platform || (event.modifiers.control && app.get_ctrl_as_command()),
             ];
             for (index, keysym) in [input::SHIFT, input::CONTROL, input::OPTION, input::COMMAND]
                 .into_iter()
@@ -2025,27 +1768,32 @@ pub fn run(
                     state.modifiers[index] = modifiers[index];
                 }
             }
-            if let Some(symbol) = keysym(event.text.as_str()) {
-                let identifier = if symbol <= 255 {
-                    char::from_u32(symbol)
-                        .unwrap_or('\0')
-                        .to_ascii_lowercase()
-                        .to_string()
+            let text =
+                if !event.modifiers.control && !event.modifiers.platform && !event.modifiers.alt {
+                    event
+                        .key_char
+                        .as_deref()
+                        .filter(|value| !value.chars().any(char::is_control))
+                        .unwrap_or(&event.key)
                 } else {
-                    event.text.to_string()
+                    &event.key
                 };
-                if down {
-                    state.keys.insert(identifier, symbol);
+            // Match releases by the GPUI key, even if Shift or Alt was released
+            // first and the printable character has changed in the meantime.
+            let identifier = event.key.to_ascii_lowercase();
+            if down {
+                if let Some(symbol) = keysym(text) {
+                    let symbol = *state.keys.entry(identifier).or_insert(symbol);
                     state.send(Command::Key {
                         keysym: symbol,
                         down: true,
                     })?;
-                } else if let Some(symbol) = state.keys.remove(&identifier) {
-                    state.send(Command::Key {
-                        keysym: symbol,
-                        down: false,
-                    })?;
                 }
+            } else if let Some(symbol) = state.keys.remove(&identifier) {
+                state.send(Command::Key {
+                    keysym: symbol,
+                    down: false,
+                })?;
             }
             Ok(())
         })();
@@ -2140,13 +1888,9 @@ pub fn run(
         }
     });
     files_ui::wire(&app, state.clone());
-    let timer = slint::Timer::default();
     let weak = app.as_weak();
     let timer_state = state.clone();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(16),
-        move || {
+    app.on_tick(move || {
             let Some(app) = weak.upgrade() else { return };
             if let Err(error) = tick_updates(&app, &timer_state) {
                 app.set_update_status(error.to_string().into());
@@ -2212,7 +1956,7 @@ pub fn run(
                             notify(&app, error);
                         }
                         app.set_editor_open(false);
-                        app.invoke_focus_canvas();
+                        app.set_canvas_focused(true);
                         let restart_audio = {
                             let mut state = timer_state.borrow_mut();
                             std::mem::take(&mut state.audio_restart)
@@ -2234,11 +1978,7 @@ pub fn run(
                         app.set_remote_cursor_scale(point_scale);
                         match update {
                             maccanvas::apple_hps::cursor::Update::Image(cursor) => {
-                                let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(
-                                    u32::from(cursor.width), u32::from(cursor.height),
-                                );
-                                pixels.make_mut_bytes().copy_from_slice(&cursor.rgba);
-                                app.set_remote_cursor_image(slint::Image::from_rgba8(pixels));
+                                app.cursor.replace(Some(crate::view::rgba_image(cursor.width.into(),cursor.height.into(),cursor.rgba.clone())));
                                 app.set_remote_cursor_width(f32::from(cursor.width));
                                 app.set_remote_cursor_height(f32::from(cursor.height));
                                 app.set_remote_cursor_hotspot_x(f32::from(cursor.hotspot_x));
@@ -2307,16 +2047,7 @@ pub fn run(
                 tick_video(&app, &timer_state)?;
                 let explorer_drag = begin_explorer_drag(&app, &mut timer_state.borrow_mut())?;
                 if let Some(drag) = explorer_drag {
-                    let weak = app.as_weak();
-                    slint::Timer::single_shot(Duration::ZERO, move || {
-                        // OLE runs a nested Windows message loop. The viewer
-                        // state is no longer borrowed when that loop starts.
-                        if let Err(error) = drag.run()
-                            && let Some(app) = weak.upgrade()
-                        {
-                            notify(&app, format!("Windows could not complete the file drag. {error}"));
-                        }
-                    });
+                    app.drag.replace(Some(drag));
                 }
                 if app.get_connected() {
                     let mut state = timer_state.borrow_mut();
@@ -2367,7 +2098,7 @@ pub fn run(
                             .into_iter()
                             .map(|(download, upload)| TrafficBar { download, upload })
                             .collect::<Vec<_>>();
-                        app.set_traffic(ModelRc::from(Rc::new(VecModel::from(bars))));
+                        app.set_traffic(bars);
                         if now.saturating_duration_since(state.network_logged) >= Duration::from_secs(60) {
                             if state.session.is_some() {
                                 state.audit.event("application.network.summary", Level::Info, json!({
@@ -2389,10 +2120,8 @@ pub fn run(
             if let Err(error) = result {
                 notify(&app, error);
             }
-        },
-    );
-    app.run()
-        .map_err(|error| Error::Display(error.to_string()))?;
+    });
+    crate::view::run(app.clone())?;
     let save_audio = state.borrow_mut().audio_persist_at.take().is_some();
     if save_audio {
         state.borrow().persist()?;
@@ -2414,39 +2143,25 @@ mod tests {
 
     #[test]
     fn named_modifiers_never_become_shortcut_letters() {
-        use slint::platform::Key;
-        for key in [
-            Key::Control,
-            Key::ControlR,
-            Key::Shift,
-            Key::ShiftR,
-            Key::Alt,
-            Key::AltGr,
-            Key::Meta,
-            Key::MetaR,
-            Key::CapsLock,
-        ] {
-            let character: char = key.into();
-            assert_eq!(keysym(&character.to_string()), None, "{key:?}");
+        for name in ["ctrl", "shift", "alt", "capslock", "platform"] {
+            assert_eq!(keysym(name), None);
         }
     }
 
     #[test]
     fn shortcut_letters_and_named_navigation_keys_keep_their_keysyms() {
-        use slint::platform::Key;
         for character in ['f', 'c', 'v', 'F', 'C', 'V'] {
             assert_eq!(keysym(&character.to_string()), Some(character as u32));
         }
         for (key, symbol) in [
-            (Key::Return, 0xff0d),
-            (Key::Tab, 0xff09),
-            (Key::Backspace, 0xff08),
-            (Key::Escape, 0xff1b),
-            (Key::LeftArrow, 0xff51),
-            (Key::F1, 0xffbe),
+            ("enter", 0xff0d),
+            ("tab", 0xff09),
+            ("backspace", 0xff08),
+            ("escape", 0xff1b),
+            ("left", 0xff51),
+            ("f1", 0xffbe),
         ] {
-            let character: char = key.into();
-            assert_eq!(keysym(&character.to_string()), Some(symbol));
+            assert_eq!(keysym(key), Some(symbol));
         }
     }
 

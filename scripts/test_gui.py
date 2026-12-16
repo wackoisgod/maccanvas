@@ -363,7 +363,7 @@ def main(executable, native_messages=False, ssh_fixture_executable=None, cancel_
             left = bounds["x"] + (width - draw_width) / 2
             top = bounds["y"] + (height - draw_height) / 2
             wait(lambda: pixel(window, left + draw_width / 4, top + draw_height / 4) == 0x0000ff,
-                 process, fixture, "visible Lanczos-rendered 4K framebuffer")
+                 process, fixture, "visible Direct3D-rendered 4K framebuffer")
             assert pixel(window, left + draw_width * 3 / 4, top + draw_height / 4) == 0x00ff00
             assert pixel(window, left + draw_width / 4, top + draw_height * 3 / 4) == 0xff0000
             assert pixel(window, left + draw_width * 3 / 4, top + draw_height * 3 / 4) == 0xffffff
@@ -408,7 +408,7 @@ def main(executable, native_messages=False, ssh_fixture_executable=None, cancel_
                      process, fixture, "Ctrl+C mapped to macOS Command+C")
                 wait(lambda: (0, 0xffeb) in fixture.keys and (0, 0x63) in fixture.keys,
                      process, fixture, "key releases")
-            print("PASS: real Slint GUI, Apple DH login, 4K Lanczos frame, DPI-aware "
+            print("PASS: real GPUI window, Apple DH login, 4K Direct3D frame, DPI-aware "
                   + ("native mouse/key message dispatch" if native_messages else "physical mouse/key input"))
             wheel_lines = wintypes.UINT()
             wheel_chars = wintypes.UINT()

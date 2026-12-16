@@ -2,12 +2,7 @@ fn main() {
     build_metadata();
     build_gpu();
     println!("cargo:rerun-if-changed=assets/logo.svg");
-    slint_build::compile_with_config(
-        "ui/app.slint",
-        slint_build::CompilerConfiguration::new().with_style("cupertino".into()),
-    )
-    .expect("Slint interface compilation failed");
-
+    println!("cargo:rerun-if-changed=assets/logo-mark.svg");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut resource = winresource::WindowsResource::new();
         resource
@@ -24,6 +19,12 @@ fn main() {
 <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
 <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
 </windowsSettings></application>
+<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+<application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application>
+</compatibility>
+<dependency><dependentAssembly>
+<assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+</dependentAssembly></dependency>
 </assembly>"#,
             )
             .compile()
@@ -170,10 +171,26 @@ fn main() {
                 resvg::tiny_skia::Transform::from_scale(size as f32 / 128.0, size as f32 / 128.0),
                 &mut pixels.as_mut(),
             );
-            images.push((
-                size,
-                pixels.encode_png().expect("Icon PNG encoding succeeds"),
-            ));
+            let png = pixels.encode_png().expect("Icon PNG encoding succeeds");
+            if size == 256 {
+                let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                std::fs::write(out.join("logo.png"), &png).expect("Write embedded viewer logo");
+                let mark = resvg::usvg::Tree::from_data(
+                    include_bytes!("assets/logo-mark.svg"),
+                    &resvg::usvg::Options::default(),
+                )
+                .expect("Logo mark is valid");
+                let mut pixels = resvg::tiny_skia::Pixmap::new(72, 72).unwrap();
+                resvg::render(
+                    &mark,
+                    resvg::tiny_skia::Transform::from_scale(3., 3.),
+                    &mut pixels.as_mut(),
+                );
+                pixels
+                    .save_png(out.join("mark.png"))
+                    .expect("Write embedded connection icon");
+            }
+            images.push((size, png));
         }
         let path =
             std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"))

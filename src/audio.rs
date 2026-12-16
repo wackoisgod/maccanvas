@@ -123,7 +123,7 @@ impl Buffer {
         {
             return Err(failed("The decoder returned an invalid stereo PCM block"));
         }
-        for frame in pcm.samples.chunks_exact(CHANNELS) {
+        for frame in pcm.samples.as_chunks::<CHANNELS>().0 {
             if self.len + CHANNELS > CAPACITY {
                 for _ in 0..CHANNELS {
                     self.samples[self.read] = 0.0;
@@ -154,7 +154,7 @@ impl Buffer {
         }
         let mut bytes = Zeroizing::new(vec![0u8; frames * CHANNELS * 4]);
         let mut source_frames = 0;
-        for frame in bytes.chunks_exact_mut(CHANNELS * 4) {
+        for frame in bytes.as_chunks_mut::<{ CHANNELS * 4 }>().0 {
             let available = self.len >= CHANNELS;
             if available {
                 source_frames += 1;
@@ -167,7 +167,7 @@ impl Buffer {
             } else {
                 self.gain += (target - self.gain).clamp(-1.0 / 480.0, 1.0 / 480.0);
             }
-            for output in frame.chunks_exact_mut(4) {
+            for output in frame.as_chunks_mut::<4>().0 {
                 let sample = if available {
                     let value = self.samples[self.read];
                     self.samples[self.read] = 0.0;

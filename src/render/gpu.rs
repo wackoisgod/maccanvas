@@ -28,7 +28,6 @@ use windows::{
 use crate::error::{Error, Result};
 use crate::geometry::Extent;
 
-pub mod interop;
 pub mod mf;
 pub mod nvdec;
 
@@ -56,14 +55,6 @@ pub fn hardware_enabled() -> Result<bool> {
                 )),
             })?;
     preference(value.as_deref())
-}
-
-fn sharing_preference(value: Option<&str>) -> bool {
-    value == Some("shared")
-}
-
-pub fn direct_sharing_enabled() -> bool {
-    sharing_preference(std::env::var("MACCANVAS_GPU_PRESENTATION").ok().as_deref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -207,7 +198,7 @@ pub enum Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn main_420(size: Extent) -> Result<(Self, String)> {
+    pub fn main_420(size: Extent) -> Result<(Self, String)> {
         let preferred = windows_adapter_luid()?;
         let adapter = adapters()?
             .into_iter()
@@ -619,14 +610,6 @@ mod tests {
             CoUninitialize();
             result
         }
-    }
-
-    #[test]
-    fn unverified_direct_sharing_is_never_the_default() {
-        assert!(!super::sharing_preference(None));
-        assert!(!super::sharing_preference(Some("readback")));
-        assert!(!super::sharing_preference(Some("unknown")));
-        assert!(super::sharing_preference(Some("shared")));
     }
 
     #[test]
